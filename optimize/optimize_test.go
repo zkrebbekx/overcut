@@ -11,13 +11,13 @@ import (
 // rising prices and points.
 func field(nd, nc int) []Asset {
 	var out []Asset
-	for i := 0; i < nd; i++ {
+	for i := range nd {
 		out = append(out, Asset{
 			ID: fmt.Sprintf("d%d", i), Name: fmt.Sprintf("D%d", i), Kind: "driver",
 			Price: 5 + float64(i), Points: float64(10 + i*2),
 		})
 	}
-	for i := 0; i < nc; i++ {
+	for i := range nc {
 		out = append(out, Asset{
 			ID: fmt.Sprintf("c%d", i), Name: fmt.Sprintf("C%d", i), Kind: "constructor",
 			Price: 10 + float64(i)*2, Points: float64(20 + i*5),
@@ -37,7 +37,7 @@ func TestBest(t *testing.T) {
 				So(teams, ShouldHaveLength, 1)
 				t := teams[0]
 				So(t.RawPoints, ShouldEqual, (16+18+20+22+24)+(30+35))
-				Convey("And the Boost doubles the best driver", func() {
+				Convey("Then the Boost doubles the best driver", func() {
 					So(t.CaptainID, ShouldEqual, "d7")
 					So(t.BoostID, ShouldBeEmpty)
 					So(t.Captain, ShouldEqual, 24)
@@ -54,7 +54,7 @@ func TestBest(t *testing.T) {
 				So(teams[0].Cost, ShouldBeLessThanOrEqualTo, 60)
 			})
 
-			Convey("And no legal team beats the returned score", func() {
+			Convey("Then no legal team beats the returned score", func() {
 				best := bruteForce(assets, 60)
 				So(teams[0].Score, ShouldEqual, best)
 			})
@@ -144,7 +144,7 @@ func bruteForce(assets []Asset, budget float64) float64 {
 				continue
 			}
 			cost, pts, top := 0.0, 0.0, -1e18
-			for i := 0; i < nd; i++ {
+			for i := range nd {
 				if mask&(1<<i) != 0 {
 					cost += drivers[i].Price
 					pts += drivers[i].Points
@@ -153,7 +153,7 @@ func bruteForce(assets []Asset, budget float64) float64 {
 					}
 				}
 			}
-			for i := 0; i < nc; i++ {
+			for i := range nc {
 				if cm&(1<<i) != 0 {
 					cost += cons[i].Price
 					pts += cons[i].Points

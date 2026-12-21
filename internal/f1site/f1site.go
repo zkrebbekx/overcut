@@ -5,6 +5,8 @@
 package f1site
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -13,10 +15,32 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zkrebbekx/overcut/internal/xerr"
 )
 
-// BaseURL is the site root. A test can point it at a local server.
-var BaseURL = "https://www.formula1.com"
+// DefaultBaseURL is the root of the public site.
+const DefaultBaseURL = "https://www.formula1.com"
+
+// The errors that the client returns. Test for them with errors.Is.
+var (
+	// ErrStatus reports an unexpected HTTP status from the site.
+	ErrStatus = errors.New("f1site: unexpected status")
+	// ErrNoRows reports a page without a classification table.
+	ErrNoRows = errors.New("f1site: no rows on the page")
+)
+
+// Client reads the results pages.
+type Client struct {
+	// BaseURL is the site root. A test can point it at a local server.
+	BaseURL string
+	HTTP    *http.Client
+}
+
+// New returns a Client for the public site with a 30-second timeout.
+func New() *Client {
+	return &Client{BaseURL: DefaultBaseURL, HTTP: &http.Client{Timeout: 30 * time.Second}}
+}
 
 // Race is one entry of the season results index.
 type Race struct {
@@ -33,34 +57,10 @@ var (
 	spaceRe  = regexp.MustCompile(`\s+`)
 )
 
-func get(client *http.Client, url string) (string, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "overcut/1 (+https://github.com/zkrebbekx/overcut)")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("f1site: get %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("f1site: get %s: status %d", url, resp.StatusCode)
-	}
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("f1site: read %s: %w", url, err)
-	}
-	return string(b), nil
-}
-
 // Index returns the season's races in page order. The slug is the site's
 // country or circuit slug, such as "italy" or "great-britain".
-func Index(client *http.Client, season int) ([]Race, error) {
-	page, err := get(client, fmt.Sprintf("%s/en/results/%d/races", BaseURL, season))
+func (c *Client) Index(ctx context.Context, season int) ([]Race, error) {
+	page, err := c.get(ctx, fmt.Sprintf("%s/en/results/%d/races", c.BaseURL, season))
 	if err != nil {
 		return nil, err
 	}
@@ -85,28 +85,49 @@ func ParseIndex(page string, season int) []Race {
 	return out
 }
 
-// slugAliases maps site slugs to a word that appears in the race name of
-// the classification source. Slugs without an alias match on their first
-// word.
-var slugAliases = map[string]string{
-	"australia":           "australian",
-	"china":               "chinese",
-	"japan":               "japanese",
-	"canada":              "canadian",
-	"barcelona-catalunya": "barcelona",
-	"austria":             "austrian",
-	"great-britain":       "british",
-	"belgium":             "belgian",
-	"hungary":             "hungarian",
-	"netherlands":         "dutch",
-	"italy":               "italian",
-	"spain":               "spanish",
-	"brazil":              "brazil",
-	"emilia-romagna":      "emilia",
-	"saudi-arabia":        "saudi",
-	"united-states":       "united states",
-	"las-vegas":           "las vegas",
-	"abu-dhabi":           "abu dhabi",
+// slugAlias returns a word that appears in the race name of the
+// classification source for a site slug. It returns false for a slug
+// without an alias; such a slug matches on its first word.
+func slugAlias(slug string) (string, bool) {
+	switch slug {
+	case "australia":
+		return "australian", true
+	case "china":
+		return "chinese", true
+	case "japan":
+		return "japanese", true
+	case "canada":
+		return "canadian", true
+	case "barcelona-catalunya":
+		return "barcelona", true
+	case "austria":
+		return "austrian", true
+	case "great-britain":
+		return "british", true
+	case "belgium":
+		return "belgian", true
+	case "hungary":
+		return "hungarian", true
+	case "netherlands":
+		return "dutch", true
+	case "italy":
+		return "italian", true
+	case "spain":
+		return "spanish", true
+	case "brazil":
+		return "brazil", true
+	case "emilia-romagna":
+		return "emilia", true
+	case "saudi-arabia":
+		return "saudi", true
+	case "united-states":
+		return "united states", true
+	case "las-vegas":
+		return "las vegas", true
+	case "abu-dhabi":
+		return "abu dhabi", true
+	}
+	return "", false
 }
 
 // MatchRace finds the index entry for a race name such as "Italian Grand
@@ -114,7 +135,7 @@ var slugAliases = map[string]string{
 func MatchRace(index []Race, raceName string) (Race, bool) {
 	name := strings.ToLower(raceName)
 	for _, r := range index {
-		key, ok := slugAliases[r.Slug]
+		key, ok := slugAlias(r.Slug)
 		if !ok {
 			key = strings.SplitN(r.Slug, "-", 2)[0]
 		}
@@ -134,31 +155,50 @@ type GridRow struct {
 }
 
 // StartingGrid fetches the official starting grid for a race id.
-func StartingGrid(client *http.Client, season int, race Race) ([]GridRow, error) {
-	page, err := get(client, fmt.Sprintf("%s/en/results/%d/races/%d/%s/starting-grid", BaseURL, season, race.ID, race.Slug))
-	if err != nil {
-		return nil, err
-	}
-	rows := ParseGrid(page)
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("f1site: no grid rows on the page for race %d", race.ID)
-	}
-	return rows, nil
+func (c *Client) StartingGrid(ctx context.Context, season int, race Race) ([]GridRow, error) {
+	return c.rows(ctx, season, race, "starting-grid", "grid")
 }
 
 // SprintQualifying fetches the official sprint qualifying classification
 // for a race id. The rows have the same shape as the grid rows, and the
 // order is the sprint grid before any penalty.
-func SprintQualifying(client *http.Client, season int, race Race) ([]GridRow, error) {
-	page, err := get(client, fmt.Sprintf("%s/en/results/%d/races/%d/%s/sprint-qualifying", BaseURL, season, race.ID, race.Slug))
+func (c *Client) SprintQualifying(ctx context.Context, season int, race Race) ([]GridRow, error) {
+	return c.rows(ctx, season, race, "sprint-qualifying", "sprint qualifying")
+}
+
+// rows fetches one results page of a race and parses its grid rows. label
+// names the page in the error for a page without rows.
+func (c *Client) rows(ctx context.Context, season int, race Race, page, label string) ([]GridRow, error) {
+	body, err := c.get(ctx, fmt.Sprintf("%s/en/results/%d/races/%d/%s/%s", c.BaseURL, season, race.ID, race.Slug, page))
 	if err != nil {
 		return nil, err
 	}
-	rows := ParseGrid(page)
+	rows := ParseGrid(body)
 	if len(rows) == 0 {
-		return nil, fmt.Errorf("f1site: no sprint qualifying rows on the page for race %d", race.ID)
+		return nil, xerr.New(ErrNoRows, "f1site: no %s rows on the page for race %d", label, race.ID)
 	}
 	return rows, nil
+}
+
+func (c *Client) get(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return "", fmt.Errorf("f1site: get %s: %w", url, err)
+	}
+	req.Header.Set("User-Agent", "overcut/1 (+https://github.com/zkrebbekx/overcut)")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("f1site: get %s: %w", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }() // A close error after the read carries no information.
+	if resp.StatusCode != http.StatusOK {
+		return "", xerr.New(ErrStatus, "f1site: get %s: status %d", url, resp.StatusCode)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("f1site: read %s: %w", url, err)
+	}
+	return string(b), nil
 }
 
 // ParseGrid extracts the grid rows from a starting-grid page or a

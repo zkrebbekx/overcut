@@ -29,11 +29,11 @@ func New(eng *engine.Engine, dataPath string, ui fs.FS) *Server {
 // Handler returns the HTTP handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/season", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.engine.Season()) })
-	mux.HandleFunc("GET /api/rules", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.engine.Rules()) })
+	mux.HandleFunc("GET /api/season", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.engine.Season()) })
+	mux.HandleFunc("GET /api/rules", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.engine.Rules()) })
 	mux.HandleFunc("GET /api/project", s.handleProject)
 	mux.HandleFunc("POST /api/optimize", s.handleOptimize)
-	mux.HandleFunc("GET /api/prices", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.engine.Prices()) })
+	mux.HandleFunc("GET /api/prices", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.engine.Prices()) })
 	mux.HandleFunc("GET /api/backtest", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.engine.Backtest(queryInt(r, "sims", 3000)))
 	})
@@ -62,21 +62,47 @@ func spaHandler(ui fs.FS) http.Handler {
 	})
 }
 
+// writeJSON writes v as an indented JSON body. It encodes v before it
+// writes the header, so an encoding failure becomes a 500 response and
+// not a truncated body.
 func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", " ")
-	_ = enc.Encode(v)
+	b, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeBody(w, http.StatusOK, b)
+}
+
+// errorBody is the JSON body of an error response.
+type errorBody struct {
+	Error string `json:"error"`
 }
 
 func writeError(w http.ResponseWriter, code int, err error) {
+	b, _ := json.Marshal(errorBody{Error: err.Error()}) //nolint:errchkjson // a struct of one string cannot fail to encode.
+	writeBody(w, code, b)
+}
+
+// writeBody writes a JSON body and a final newline. A write error means
+// that the client went away, so it is not reported.
+func writeBody(w http.ResponseWriter, code int, b []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+	_, _ = w.Write(append(b, '\n'))
 }
 
 func queryInt(r *http.Request, name string, def int) int {
 	if v, err := strconv.Atoi(r.URL.Query().Get(name)); err == nil {
+		return v
+	}
+	return def
+}
+
+// queryUint returns a query parameter as an unsigned integer, or def when
+// the parameter is absent or not a valid unsigned integer.
+func queryUint(r *http.Request, name string, def uint64) uint64 {
+	if v, err := strconv.ParseUint(r.URL.Query().Get(name), 10, 64); err == nil {
 		return v
 	}
 	return def
@@ -94,7 +120,7 @@ func (s *Server) handleProject(w http.ResponseWriter, r *http.Request) {
 	view, err := s.engine.Project(engine.ProjectInput{
 		Round: queryInt(r, "round", 0),
 		Sims:  queryInt(r, "sims", 0),
-		Seed:  uint64(queryInt(r, "seed", 0)),
+		Seed:  queryUint(r, "seed", 0),
 		Conditions: engine.Conditions{
 			Quali: queryList(r, "quali"), Grid: queryList(r, "grid"),
 			Back: queryList(r, "back"), FP3: queryList(r, "fp3"),
@@ -146,7 +172,7 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	prev := s.engine.Data()
-	d, err := dataset.Sync(prev.Season, &prev)
+	d, err := dataset.Sync(r.Context(), prev.Season, &prev)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return

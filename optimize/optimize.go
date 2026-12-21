@@ -70,6 +70,32 @@ type Team struct {
 
 // Best enumerates every legal team and returns the TopN best by Score.
 func Best(assets []Asset, opt Options) []Team {
+	opt.setDefaults()
+	var drivers, cons []Asset
+	for i := range assets {
+		switch assets[i].Kind {
+		case kindDriver:
+			drivers = append(drivers, assets[i])
+		case kindConstructor:
+			cons = append(cons, assets[i])
+		}
+	}
+	if len(drivers) < opt.DriverSlots || len(cons) < opt.ConstructorSlots {
+		return nil
+	}
+	s := newSearch(drivers, cons, &opt)
+	s.scan()
+	return s.top
+}
+
+// The asset kinds.
+const (
+	kindDriver      = "driver"
+	kindConstructor = "constructor"
+)
+
+// setDefaults sets the zero fields that have a default.
+func (opt *Options) setDefaults() {
 	if opt.TopN <= 0 {
 		opt.TopN = 1
 	}
@@ -79,144 +105,173 @@ func Best(assets []Asset, opt Options) []Team {
 	if opt.ExtraBoostMultiplier == 0 {
 		opt.ExtraBoostMultiplier = 3
 	}
+}
 
-	var drivers, cons []Asset
-	for _, a := range assets {
-		switch a.Kind {
-		case "driver":
-			drivers = append(drivers, a)
-		case "constructor":
-			cons = append(cons, a)
-		}
-	}
-	if len(drivers) < opt.DriverSlots || len(cons) < opt.ConstructorSlots {
-		return nil
-	}
+// agg holds the precomputed totals of one driver set or constructor set.
+type agg struct {
+	idx     []int
+	cost    float64
+	points  float64
+	best    float64 // best driver points, for the top multiplier
+	second  float64 // second-best driver points, for the x3 chip
+	bestIdx int
+	secIdx  int
+	keepers int // members already on the current team
+}
 
+// search is the state of one exhaustive team search.
+type search struct {
+	opt          *Options
+	drivers      []Asset
+	cons         []Asset
+	hasCurrent   bool
+	dAggs, cAggs []agg
+	slots        int
+	boostX       float64
+	extraX       float64
+
+	top   []Team
+	worst float64
+}
+
+func newSearch(drivers, cons []Asset, opt *Options) *search {
 	current := map[string]bool{}
 	for _, id := range opt.CurrentTeam {
 		current[id] = true
 	}
-
-	conPairs := combinations(len(cons), opt.ConstructorSlots)
+	s := &search{
+		opt:        opt,
+		drivers:    drivers,
+		cons:       cons,
+		hasCurrent: len(current) > 0,
+		slots:      opt.DriverSlots + opt.ConstructorSlots,
+		boostX:     float64(opt.BoostMultiplier - 1),
+		extraX:     float64(opt.ExtraBoostMultiplier - 1),
+		worst:      -1e18,
+	}
 	driverSets := combinations(len(drivers), opt.DriverSlots)
-
-	// Precompute per-set aggregates.
-	type agg struct {
-		idx     []int
-		cost    float64
-		points  float64
-		best    float64 // best driver points, for the top multiplier
-		second  float64 // second-best driver points, for the x3 chip
-		bestIdx int
-		secIdx  int
-		keepers int // members already on the current team
-	}
-	dAggs := make([]agg, 0, len(driverSets))
+	s.dAggs = make([]agg, 0, len(driverSets))
 	for _, set := range driverSets {
-		a := agg{idx: set, bestIdx: -1, secIdx: -1}
-		for _, i := range set {
-			d := drivers[i]
-			a.cost += d.Price
-			a.points += d.Points
-			switch {
-			case a.bestIdx < 0 || d.Points > a.best:
-				a.second, a.secIdx = a.best, a.bestIdx
-				a.best, a.bestIdx = d.Points, i
-			case a.secIdx < 0 || d.Points > a.second:
-				a.second, a.secIdx = d.Points, i
-			}
-			if current[d.ID] {
-				a.keepers++
-			}
-		}
-		dAggs = append(dAggs, a)
+		s.dAggs = append(s.dAggs, driverAgg(drivers, set, current))
 	}
-	cAggs := make([]agg, 0, len(conPairs))
+	conPairs := combinations(len(cons), opt.ConstructorSlots)
+	s.cAggs = make([]agg, 0, len(conPairs))
 	for _, set := range conPairs {
-		var a agg
-		a.idx = set
-		for _, i := range set {
-			c := cons[i]
-			a.cost += c.Price
-			a.points += c.Points
-			if current[c.ID] {
-				a.keepers++
-			}
-		}
-		cAggs = append(cAggs, a)
+		s.cAggs = append(s.cAggs, consAgg(cons, set, current))
 	}
+	return s
+}
 
-	slots := opt.DriverSlots + opt.ConstructorSlots
-	boostX := float64(opt.BoostMultiplier - 1)
-	extraX := float64(opt.ExtraBoostMultiplier - 1)
+// driverAgg returns the totals of one driver set, with its best and
+// second-best driver.
+func driverAgg(drivers []Asset, set []int, current map[string]bool) agg {
+	a := agg{idx: set, bestIdx: -1, secIdx: -1}
+	for _, i := range set {
+		d := &drivers[i]
+		a.cost += d.Price
+		a.points += d.Points
+		switch {
+		case a.bestIdx < 0 || d.Points > a.best:
+			a.second, a.secIdx = a.best, a.bestIdx
+			a.best, a.bestIdx = d.Points, i
+		case a.secIdx < 0 || d.Points > a.second:
+			a.second, a.secIdx = d.Points, i
+		}
+		if current[d.ID] {
+			a.keepers++
+		}
+	}
+	return a
+}
 
-	var top []Team
-	worst := -1e18
+// consAgg returns the totals of one constructor set.
+func consAgg(cons []Asset, set []int, current map[string]bool) agg {
+	a := agg{idx: set}
+	for _, i := range set {
+		c := &cons[i]
+		a.cost += c.Price
+		a.points += c.Points
+		if current[c.ID] {
+			a.keepers++
+		}
+	}
+	return a
+}
 
-	for _, da := range dAggs {
-		for _, ca := range cAggs {
+// scan scores the team of each driver set and constructor set, and keeps
+// the top N. The loop runs once per legal team, so it stays small.
+func (s *search) scan() {
+	opt := s.opt
+	for i := range s.dAggs {
+		da := &s.dAggs[i]
+		for j := range s.cAggs {
+			ca := &s.cAggs[j]
 			cost := da.cost + ca.cost
 			if !opt.Limitless && cost > opt.Budget+1e-9 {
 				continue
 			}
-			raw := da.points + ca.points
 			// The x3 chip triples the best driver; the regular Boost then
 			// doubles the second-best. Without the chip, the Boost doubles
 			// the best.
-			captain := boostX * da.best
+			captain := s.boostX * da.best
 			if opt.ExtraBoost {
-				captain = extraX*da.best + boostX*da.second
+				captain = s.extraX*da.best + s.boostX*da.second
 			}
-
-			transfers := 0
-			penalty := 0.0
-			if len(current) > 0 {
-				transfers = slots - da.keepers - ca.keepers
-				if !opt.Wildcard {
-					extra := transfers - opt.FreeTransfers
-					if extra > 0 {
-						penalty = float64(extra * opt.TransferPenalty)
-					}
-				}
-			}
-			score := raw + captain + penalty
-			if len(top) == opt.TopN && score <= worst {
+			transfers, penalty := s.transfers(da, ca)
+			score := da.points + ca.points + captain + penalty
+			if len(s.top) == opt.TopN && score <= s.worst {
 				continue
 			}
-
-			t := Team{
+			s.keep(da, ca, Team{
 				Cost:      cost,
-				RawPoints: raw,
+				RawPoints: da.points + ca.points,
 				Captain:   captain,
 				Transfers: transfers,
 				Penalty:   penalty,
 				Score:     score,
-			}
-			for _, i := range da.idx {
-				t.Drivers = append(t.Drivers, drivers[i])
-			}
-			t.CaptainID = drivers[da.bestIdx].ID
-			if opt.ExtraBoost && da.secIdx >= 0 {
-				t.BoostID = drivers[da.secIdx].ID
-			}
-			for _, i := range ca.idx {
-				t.Constructors = append(t.Constructors, cons[i])
-			}
-
-			top = insertTop(top, t, opt.TopN)
-			worst = top[len(top)-1].Score
+			})
 		}
 	}
-	return top
+}
+
+// keep adds the assets of the two sets to t and inserts t in the top N.
+func (s *search) keep(da, ca *agg, t Team) {
+	for _, i := range da.idx {
+		t.Drivers = append(t.Drivers, s.drivers[i])
+	}
+	t.CaptainID = s.drivers[da.bestIdx].ID
+	if s.opt.ExtraBoost && da.secIdx >= 0 {
+		t.BoostID = s.drivers[da.secIdx].ID
+	}
+	for _, i := range ca.idx {
+		t.Constructors = append(t.Constructors, s.cons[i])
+	}
+	s.top = insertTop(s.top, &t, s.opt.TopN)
+	s.worst = s.top[len(s.top)-1].Score
+}
+
+// transfers returns the transfer count from the current team and the
+// penalty for the transfers beyond the free allowance.
+func (s *search) transfers(da, ca *agg) (count int, penalty float64) {
+	if !s.hasCurrent {
+		return 0, 0
+	}
+	count = s.slots - da.keepers - ca.keepers
+	if s.opt.Wildcard {
+		return count, 0
+	}
+	if extra := count - s.opt.FreeTransfers; extra > 0 {
+		penalty = float64(extra * s.opt.TransferPenalty)
+	}
+	return count, penalty
 }
 
 // insertTop inserts a team into a descending top-N list.
-func insertTop(top []Team, t Team, n int) []Team {
+func insertTop(top []Team, t *Team, n int) []Team {
 	i := sort.Search(len(top), func(i int) bool { return top[i].Score < t.Score })
 	top = append(top, Team{})
 	copy(top[i+1:], top[i:])
-	top[i] = t
+	top[i] = *t
 	if len(top) > n {
 		top = top[:n]
 	}

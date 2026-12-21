@@ -1,7 +1,8 @@
 package f1site
 
 import (
-	"fmt"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,7 +43,7 @@ func TestParseIndex(t *testing.T) {
 				So(r.ID, ShouldEqual, 1293)
 			})
 			_, ok = MatchRace(ParseIndex(indexPage, 2026), "Monaco Grand Prix")
-			Convey("And an absent race does not match", func() {
+			Convey("Then an absent race does not match", func() {
 				So(ok, ShouldBeFalse)
 			})
 		})
@@ -71,18 +72,16 @@ func TestSprintQualifying(t *testing.T) {
 	Convey("Given a local server with a sprint qualifying page", t, func() {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/sprint-qualifying") {
-				fmt.Fprint(w, gridPage)
+				_, _ = io.WriteString(w, gridPage)
 				return
 			}
 			http.NotFound(w, r)
 		}))
 		defer srv.Close()
-		old := BaseURL
-		BaseURL = srv.URL
-		defer func() { BaseURL = old }()
+		c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 
 		Convey("When the sprint qualifying order is fetched", func() {
-			rows, err := SprintQualifying(nil, 2026, Race{ID: 1296, Slug: "singapore"})
+			rows, err := c.SprintQualifying(context.Background(), 2026, Race{ID: 1296, Slug: "singapore"})
 			Convey("Then the rows come back in classification order", func() {
 				So(err, ShouldBeNil)
 				So(rows, ShouldHaveLength, 3)

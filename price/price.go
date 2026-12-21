@@ -10,8 +10,9 @@
 package price
 
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/zkrebbekx/overcut/internal/dataset"
 )
@@ -65,10 +66,10 @@ func clip(change, price float64) float64 {
 
 // recentForm returns the mean official points of the last FormWindow
 // gamedays at or before gameday g.
-func recentForm(a dataset.Asset, g int) (float64, bool) {
+func recentForm(a *dataset.Asset, g int) (float64, bool) {
 	var pts []float64
-	for _, h := range a.History {
-		if h.Gameday <= g {
+	for i := range a.History {
+		if h := &a.History[i]; h.Gameday <= g {
 			pts = append(pts, h.Points)
 		}
 	}
@@ -117,61 +118,72 @@ func moments(values []float64) (mean, sd float64) {
 // gameday g-1.
 func Examples(d dataset.Data) []Example {
 	var out []Example
-	gamedays := map[int]bool{}
-	for _, a := range d.Assets {
-		for _, h := range a.History {
-			gamedays[h.Gameday] = true
-		}
-	}
-	var gs []int
-	for g := range gamedays {
-		gs = append(gs, g)
-	}
-	sort.Ints(gs)
-
-	for _, g := range gs {
+	for _, g := range gamedays(&d) {
 		if g == 1 {
 			continue // no prior form
 		}
 		for _, kind := range []dataset.Kind{dataset.KindDriver, dataset.KindConstructor} {
-			var rows []Example
-			var forms, owns []float64
-			for _, a := range d.Assets {
-				if a.Kind != kind {
-					continue
-				}
-				cur, ok := a.RoundHistory(g)
-				if !ok {
-					continue
-				}
-				prev, ok := a.RoundHistory(g - 1)
-				if !ok {
-					continue
-				}
-				form, ok := recentForm(a, g-1)
-				if !ok {
-					continue
-				}
-				rows = append(rows, Example{
-					AssetID: a.ID,
-					Kind:    kind,
-					Gameday: g,
-					Change:  cur.Price - cur.OldPrice,
-					Price:   cur.OldPrice,
-				})
-				forms = append(forms, form)
-				owns = append(owns, prev.Ownership)
-			}
-			fz := zscores(forms)
-			oz := zscores(owns)
-			for i := range rows {
-				rows[i].FormZ = fz[i]
-				rows[i].OwnZ = oz[i]
-			}
-			out = append(out, rows...)
+			out = append(out, examplesAt(&d, kind, g)...)
 		}
 	}
 	return out
+}
+
+// gamedays returns every gameday in the asset histories, in order.
+func gamedays(d *dataset.Data) []int {
+	seen := map[int]bool{}
+	for i := range d.Assets {
+		for j := range d.Assets[i].History {
+			seen[d.Assets[i].History[j].Gameday] = true
+		}
+	}
+	gs := make([]int, 0, len(seen))
+	for g := range seen {
+		gs = append(gs, g)
+	}
+	slices.Sort(gs)
+	return gs
+}
+
+// examplesAt returns the price movements of one kind of asset at gameday g,
+// with the form and ownership as z-scores within the gameday.
+func examplesAt(d *dataset.Data, kind dataset.Kind, g int) []Example {
+	var rows []Example
+	var forms, owns []float64
+	for i := range d.Assets {
+		a := &d.Assets[i]
+		if a.Kind != kind {
+			continue
+		}
+		cur, ok := a.RoundHistory(g)
+		if !ok {
+			continue
+		}
+		prev, ok := a.RoundHistory(g - 1)
+		if !ok {
+			continue
+		}
+		form, ok := recentForm(a, g-1)
+		if !ok {
+			continue
+		}
+		rows = append(rows, Example{
+			AssetID: a.ID,
+			Kind:    kind,
+			Gameday: g,
+			Change:  cur.Price - cur.OldPrice,
+			Price:   cur.OldPrice,
+		})
+		forms = append(forms, form)
+		owns = append(owns, prev.Ownership)
+	}
+	fz := zscores(forms)
+	oz := zscores(owns)
+	for i := range rows {
+		rows[i].FormZ = fz[i]
+		rows[i].OwnZ = oz[i]
+	}
+	return rows
 }
 
 // Fit computes per-kind least-squares coefficients on the examples.
@@ -201,8 +213,8 @@ func ols(xs [][3]float64, ys []float64) [3]float64 {
 	}
 	var a [3][4]float64
 	for i, x := range xs {
-		for r := 0; r < 3; r++ {
-			for c := 0; c < 3; c++ {
+		for r := range 3 {
+			for c := range 3 {
 				a[r][c] += x[r] * x[c]
 			}
 			a[r][3] += x[r] * ys[i]
@@ -211,8 +223,13 @@ func ols(xs [][3]float64, ys []float64) [3]float64 {
 	const ridge = 1e-3
 	a[1][1] += ridge
 	a[2][2] += ridge
-	// Gaussian elimination with partial pivoting.
-	for col := 0; col < 3; col++ {
+	return solve3(&a)
+}
+
+// solve3 solves the augmented 3x3 system a by Gaussian elimination with
+// partial pivoting. It returns zeros for a singular system.
+func solve3(a *[3][4]float64) [3]float64 {
+	for col := range 3 {
 		piv := col
 		for r := col + 1; r < 3; r++ {
 			if math.Abs(a[r][col]) > math.Abs(a[piv][col]) {
@@ -223,21 +240,26 @@ func ols(xs [][3]float64, ys []float64) [3]float64 {
 		if math.Abs(a[col][col]) < 1e-12 {
 			return [3]float64{}
 		}
-		for r := 0; r < 3; r++ {
-			if r == col {
-				continue
-			}
-			f := a[r][col] / a[col][col]
-			for c := col; c < 4; c++ {
-				a[r][c] -= f * a[col][c]
+		for r := range 3 {
+			if r != col {
+				eliminate(a, r, col)
 			}
 		}
 	}
 	var out [3]float64
-	for r := 0; r < 3; r++ {
+	for r := range 3 {
 		out[r] = a[r][3] / a[r][r]
 	}
 	return out
+}
+
+// eliminate subtracts a multiple of the pivot row col from row r, so that
+// a[r][col] becomes zero.
+func eliminate(a *[3][4]float64, r, col int) {
+	f := a[r][col] / a[col][col]
+	for c := col; c < 4; c++ {
+		a[r][c] -= f * a[col][c]
+	}
 }
 
 // predict applies the model to one feature row and clips to the tier.
@@ -253,8 +275,9 @@ func Predict(d dataset.Data, m Model) []Prediction {
 	for _, kind := range []dataset.Kind{dataset.KindDriver, dataset.KindConstructor} {
 		var assets []dataset.Asset
 		var forms, owns []float64
-		for _, a := range d.Assets {
-			if a.Kind != kind || !d.Selectable(a) {
+		for i := range d.Assets {
+			a := &d.Assets[i]
+			if a.Kind != kind || !d.Selectable(*a) {
 				continue
 			}
 			latest, ok := a.Latest()
@@ -265,7 +288,7 @@ func Predict(d dataset.Data, m Model) []Prediction {
 			if !ok {
 				continue
 			}
-			assets = append(assets, a)
+			assets = append(assets, *a)
 			forms = append(forms, form)
 			owns = append(owns, latest.Ownership)
 		}
@@ -282,7 +305,7 @@ func Predict(d dataset.Data, m Model) []Prediction {
 			})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Change > out[j].Change })
+	slices.SortFunc(out, func(a, b Prediction) int { return cmp.Compare(b.Change, a.Change) })
 	return out
 }
 

@@ -178,7 +178,7 @@ func Default() Config {
 // default value.
 func Load(path string) (Config, error) {
 	cfg := Default()
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the caller chooses the rules file to load.
 	if err != nil {
 		return cfg, fmt.Errorf("rules: read %s: %w", path, err)
 	}
@@ -269,50 +269,10 @@ func (c Config) DriverBreakdown(w DriverWeekend) Breakdown {
 		b.Quali = positional(c.QualiPoints, w.QualiPos)
 	}
 
-	// Sprint. Sprint qualifying scores nothing. Overtakes score even when
-	// the driver retires. An unclassified driver takes the penalty and no
-	// position points.
 	if w.HasSprint {
-		b.SprintOvers = w.SprintOvers * c.Overtake
-		if w.SprintDNF || w.SprintDSQ {
-			b.SprintDNF = c.SprintDNF
-		} else {
-			b.SprintResult = positional(c.SprintPoints, w.SprintPos)
-			delta := w.SprintGrid - w.SprintPos
-			if delta > 0 {
-				b.SprintPosition = delta * c.PositionGained
-			} else {
-				lost := -delta
-				if lost > c.SprintMaxLost {
-					lost = c.SprintMaxLost
-				}
-				b.SprintPosition = lost * c.PositionLost
-			}
-			if w.SprintFL {
-				b.SprintFL = c.SprintFastestLap
-			}
-		}
+		c.sprint(&w, &b)
 	}
-
-	// Race. Same structure; positions lost are not capped.
-	b.Overtakes = w.Overtakes * c.Overtake
-	if w.DNF || w.RaceDSQ {
-		b.RaceDNF = c.RaceDNF
-	} else {
-		b.RaceResult = positional(c.RacePoints, w.FinishPos)
-		delta := w.GridPos - w.FinishPos
-		if delta > 0 {
-			b.RacePosition = delta * c.PositionGained
-		} else {
-			b.RacePosition = -delta * c.PositionLost
-		}
-		if w.FastestLap {
-			b.FastestLap = c.FastestLap
-		}
-		if w.DOTD {
-			b.DOTD = c.DriverOfTheDay
-		}
-	}
+	c.race(&w, &b)
 	return b
 }
 
@@ -400,6 +360,48 @@ func (c Config) ConstructorPointsBoth(a, b DriverWeekend, pitStopPts int) (total
 		noNegative += pitStopPts
 	}
 	return total, noNegative
+}
+
+// sprint adds the sprint points. Sprint qualifying scores nothing.
+// Overtakes score even when the driver retires. An unclassified driver
+// takes the penalty and no position points.
+func (c Config) sprint(w *DriverWeekend, b *Breakdown) {
+	b.SprintOvers = w.SprintOvers * c.Overtake
+	if w.SprintDNF || w.SprintDSQ {
+		b.SprintDNF = c.SprintDNF
+		return
+	}
+	b.SprintResult = positional(c.SprintPoints, w.SprintPos)
+	if delta := w.SprintGrid - w.SprintPos; delta > 0 {
+		b.SprintPosition = delta * c.PositionGained
+	} else {
+		b.SprintPosition = min(-delta, c.SprintMaxLost) * c.PositionLost
+	}
+	if w.SprintFL {
+		b.SprintFL = c.SprintFastestLap
+	}
+}
+
+// race adds the race points. The structure is the same as the sprint, but
+// the positions lost are not capped.
+func (c Config) race(w *DriverWeekend, b *Breakdown) {
+	b.Overtakes = w.Overtakes * c.Overtake
+	if w.DNF || w.RaceDSQ {
+		b.RaceDNF = c.RaceDNF
+		return
+	}
+	b.RaceResult = positional(c.RacePoints, w.FinishPos)
+	if delta := w.GridPos - w.FinishPos; delta > 0 {
+		b.RacePosition = delta * c.PositionGained
+	} else {
+		b.RacePosition = -delta * c.PositionLost
+	}
+	if w.FastestLap {
+		b.FastestLap = c.FastestLap
+	}
+	if w.DOTD {
+		b.DOTD = c.DriverOfTheDay
+	}
 }
 
 // stripDriverOnly removes the awards that only a driver scores.

@@ -4,20 +4,32 @@
 package engine
 
 import (
-	"encoding/json"
+	"cmp"
+	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/zkrebbekx/overcut/backtest"
 	"github.com/zkrebbekx/overcut/internal/dataset"
+	"github.com/zkrebbekx/overcut/internal/xerr"
 	"github.com/zkrebbekx/overcut/model"
 	"github.com/zkrebbekx/overcut/optimize"
 	"github.com/zkrebbekx/overcut/price"
 	"github.com/zkrebbekx/overcut/rules"
+)
+
+// The errors that the engine returns. Test for them with errors.Is.
+var (
+	// ErrSeasonComplete means that no round is left to project.
+	ErrSeasonComplete = errors.New("the season is complete; pass a round")
+	// ErrUnknownRound means that the round is not on the calendar.
+	ErrUnknownRound = errors.New("the round is not on the calendar")
+	// ErrNoResults means that the round, or every round, has no results.
+	ErrNoResults = errors.New("no completed rounds")
 )
 
 // Engine holds the dataset and the rules, and caches expensive results.
@@ -128,7 +140,7 @@ type HistoryView struct {
 
 // teamName returns the asset's team, falling back to the asset's own name
 // for a constructor recorded without one.
-func teamName(a dataset.Asset) string {
+func teamName(a *dataset.Asset) string {
 	if a.TeamName != "" {
 		return a.TeamName
 	}
@@ -144,7 +156,8 @@ func (e *Engine) Season() SeasonView {
 	if r, ok := d.NextRound(); ok {
 		v.NextRound = r.Round
 	}
-	for _, r := range d.Rounds {
+	for i := range d.Rounds {
+		r := &d.Rounds[i]
 		v.Rounds = append(v.Rounds, RoundView{
 			Round: r.Round, Name: r.Name, CircuitID: r.CircuitID, Date: r.Date,
 			HasSprint: r.HasSprint, HasResults: r.HasResults,
@@ -152,7 +165,8 @@ func (e *Engine) Season() SeasonView {
 			Provisional: r.Provisional(time.Now().UTC()),
 		})
 	}
-	for _, a := range d.Assets {
+	for i := range d.Assets {
+		a := &d.Assets[i]
 		latest, ok := a.Latest()
 		if !ok {
 			continue
@@ -161,9 +175,10 @@ func (e *Engine) Season() SeasonView {
 			ID: a.ID, Kind: string(a.Kind), Name: a.Name, TLA: a.TLA,
 			TeamID: a.TeamID, TeamName: teamName(a),
 			Price: latest.Price, OldPrice: latest.OldPrice, Ownership: latest.Ownership,
-			Selectable: d.Selectable(a),
+			Selectable: d.Selectable(*a),
 		}
-		for _, h := range a.History {
+		for j := range a.History {
+			h := &a.History[j]
 			av.Total += h.Points
 			av.History = append(av.History, HistoryView{
 				Gameday: h.Gameday, Price: h.Price, Points: h.Points,
@@ -237,9 +252,10 @@ func (c Conditions) toModel() model.Conditions {
 	return mc
 }
 
+// key returns a cache key that is unique for each set of conditions. The
+// %q verb quotes each name, so no two sets of conditions give the same key.
 func (c Conditions) key() string {
-	b, _ := json.Marshal(c)
-	return string(b)
+	return fmt.Sprintf("%q", c)
 }
 
 // ProjectInput is the projection request. A zero Round means the next
@@ -300,7 +316,7 @@ func withKnownWeekend(target dataset.Round, cond Conditions) (Conditions, known)
 			for tla := range dnf {
 				cond.SprintDNF = append(cond.SprintDNF, tla)
 			}
-			sort.Strings(cond.SprintDNF)
+			slices.Sort(cond.SprintDNF)
 			k.sprint = true
 		}
 	}
@@ -337,83 +353,6 @@ type AssetProjection struct {
 	HasActual bool    `json:"has_actual"`
 }
 
-func (e *Engine) resolveRound(round int) (dataset.Round, error) {
-	if round == 0 {
-		next, ok := e.data.NextRound()
-		if !ok {
-			return dataset.Round{}, fmt.Errorf("the season is complete; pass a round")
-		}
-		return next, nil
-	}
-	for _, r := range e.data.Rounds {
-		if r.Round == round {
-			return r, nil
-		}
-	}
-	return dataset.Round{}, fmt.Errorf("round %d is not on the calendar", round)
-}
-
-// simulate returns a cached or fresh simulation. The caller holds the read
-// lock.
-func (e *Engine) simulate(target dataset.Round, sims int, seed uint64, cond Conditions) model.SimResult {
-	if sims <= 0 {
-		sims = 20000
-	}
-	if seed == 0 {
-		seed = 1
-	}
-	key := fmt.Sprintf("%d|%d|%d|%s", target.Round, sims, seed, cond.key())
-	e.cacheMu.Lock()
-	res, ok := e.simCache[key]
-	e.cacheMu.Unlock()
-	if ok {
-		return res
-	}
-	m := model.Fit(e.data, e.cfg, target.Round-1)
-	res = m.SimulateWith(target.Round, target.HasSprint, sims, seed, cond.toModel())
-	e.cacheMu.Lock()
-	e.simCache[key] = res
-	e.cacheMu.Unlock()
-	return res
-}
-
-func (e *Engine) projectionView(target dataset.Round, sim model.SimResult, cond Conditions) ProjectionView {
-	v := ProjectionView{Round: target.Round, Name: target.Name, HasSprint: target.HasSprint, Sims: sim.Sims, Conditions: cond}
-	for _, a := range e.data.Assets {
-		p, ok := sim.ByID(a.ID)
-		if !ok {
-			continue
-		}
-		latest, _ := a.Latest()
-		var sum, n float64
-		for _, h := range a.History {
-			if h.Gameday < target.Round {
-				sum += h.Points
-				n++
-			}
-		}
-		ap := AssetProjection{
-			ID: a.ID, Name: a.Name, Kind: string(a.Kind), TLA: a.TLA, TeamID: a.TeamID, TeamName: teamName(a),
-			Price: latest.Price, Ownership: latest.Ownership,
-			Mean: p.Mean, SD: p.SD, P10: p.P10, P50: p.P50, P90: p.P90,
-		}
-		if h, ok := a.RoundHistory(target.Round - 1); ok {
-			ap.LastPts = h.Points
-		}
-		if n > 0 {
-			ap.AvgPts = sum / n
-		}
-		if target.HasResults {
-			if h, ok := a.RoundHistory(target.Round); ok {
-				ap.Actual, ap.HasActual = h.Points, true
-			}
-		}
-		v.Assets = append(v.Assets, ap)
-	}
-	sort.Slice(v.Assets, func(i, j int) bool { return v.Assets[i].Mean > v.Assets[j].Mean })
-	return v
-}
-
 // Project simulates one round.
 func (e *Engine) Project(in ProjectInput) (ProjectionView, error) {
 	e.mu.RLock()
@@ -424,7 +363,7 @@ func (e *Engine) Project(in ProjectInput) (ProjectionView, error) {
 	}
 	cond, k := withKnownWeekend(target, in.Conditions)
 	sim := e.simulate(target, in.Sims, in.Seed, cond)
-	view := e.projectionView(target, sim, cond)
+	view := e.projectionView(&target, sim, cond)
 	view.QualiFromData, view.GridFromData, view.SprintFromData, view.SprintGridFromData = k.quali, k.grid, k.sprint, k.sprintGrid
 	return view, nil
 }
@@ -480,16 +419,12 @@ type ChipValue struct {
 }
 
 // teamSamples sums the joint samples of a team, with the boosts and the
-// transfer penalty, under normal or No Negative scoring.
-func teamSamples(sim model.SimResult, t optimize.Team, noNegative bool) []float64 {
-	src := sim.Samples
-	if noNegative {
-		src = sim.SamplesNN
-	}
-	n := sim.Sims
+// transfer penalty. samples holds the samples per asset ID under normal or
+// No Negative scoring; n is the simulation count.
+func teamSamples(n int, samples map[string][]float64, t *optimize.Team) []float64 {
 	out := make([]float64, n)
 	add := func(id string, mult float64) {
-		s := src[id]
+		s := samples[id]
 		if len(s) != n {
 			return
 		}
@@ -497,21 +432,11 @@ func teamSamples(sim model.SimResult, t optimize.Team, noNegative bool) []float6
 			out[i] += mult * s[i]
 		}
 	}
-	for _, d := range t.Drivers {
-		mult := 1.0
-		if d.ID == t.CaptainID {
-			if t.BoostID != "" {
-				mult = 3
-			} else {
-				mult = 2
-			}
-		} else if d.ID == t.BoostID {
-			mult = 2
-		}
-		add(d.ID, mult)
+	for i := range t.Drivers {
+		add(t.Drivers[i].ID, boostMultiplier(t, t.Drivers[i].ID))
 	}
-	for _, c := range t.Constructors {
-		add(c.ID, 1)
+	for i := range t.Constructors {
+		add(t.Constructors[i].ID, 1)
 	}
 	for i := range out {
 		out[i] += t.Penalty
@@ -519,18 +444,34 @@ func teamSamples(sim model.SimResult, t optimize.Team, noNegative bool) []float6
 	return out
 }
 
+// boostMultiplier returns the score multiplier of a driver on a team: 3 for
+// the captain under the x3 chip, 2 for the Boost, and 1 for the others.
+func boostMultiplier(t *optimize.Team, id string) float64 {
+	switch id {
+	case t.CaptainID:
+		if t.BoostID != "" {
+			return 3
+		}
+		return 2
+	case t.BoostID:
+		return 2
+	}
+	return 1
+}
+
 // autopilotGain is the expected gain of assigning the Boost after the race
 // to the team's best driver, over the pre-chosen captain.
-func autopilotGain(sim model.SimResult, t optimize.Team) float64 {
+func autopilotGain(sim model.SimResult, t *optimize.Team) float64 {
 	n := sim.Sims
 	if n == 0 {
 		return 0
 	}
 	var gain float64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		best := math.Inf(-1)
 		chosen := 0.0
-		for _, d := range t.Drivers {
+		for j := range t.Drivers {
+			d := &t.Drivers[j]
 			s := sim.Samples[d.ID]
 			if len(s) != n {
 				continue
@@ -572,7 +513,7 @@ type OptimizeView struct {
 	Chips []ChipValue `json:"chips"`
 }
 
-func teamView(t optimize.Team, current map[string]bool) TeamView {
+func teamView(t *optimize.Team, current map[string]bool) TeamView {
 	// In and Out start as empty slices so JSON carries [] rather than null.
 	tv := TeamView{
 		CaptainID: t.CaptainID, BoostID: t.BoostID, Cost: t.Cost, RawPoints: t.RawPoints,
@@ -598,8 +539,8 @@ func teamView(t optimize.Team, current map[string]bool) TeamView {
 			tv.Out = append(tv.Out, id)
 		}
 	}
-	sort.Strings(tv.In)
-	sort.Strings(tv.Out)
+	slices.Sort(tv.In)
+	slices.Sort(tv.Out)
 	return tv
 }
 
@@ -620,41 +561,6 @@ func (e *Engine) Optimize(in OptimizeInput) (OptimizeView, error) {
 	cond, k := withKnownWeekend(target, in.Conditions)
 	in.Conditions = cond
 	sim := e.simulate(target, in.Sims, in.Seed, cond)
-	pick := func(p model.Projection) float64 {
-		switch in.Risk {
-		case "p10":
-			return p.P10
-		case "p90":
-			return p.P90
-		default:
-			return p.Mean
-		}
-	}
-	// assetsFor builds the optimizer's asset list from the projection,
-	// under normal or No Negative scoring.
-	assetsFor := func(noNegative bool) ([]optimize.Asset, map[string]float64) {
-		var assets []optimize.Asset
-		points := map[string]float64{}
-		for _, a := range e.data.Assets {
-			if !e.data.Selectable(a) {
-				continue
-			}
-			h, _ := a.Latest()
-			p, ok := sim.ByID(a.ID)
-			if !ok {
-				continue
-			}
-			v := pick(p)
-			if noNegative {
-				v = p.MeanNN
-			}
-			points[a.ID] = v
-			assets = append(assets, optimize.Asset{
-				ID: a.ID, Name: a.Name, Kind: string(a.Kind), Price: h.Price, Points: v,
-			})
-		}
-		return assets, points
-	}
 	baseOpt := optimize.Options{
 		Budget:           e.cfg.Budget,
 		DriverSlots:      e.cfg.TeamDrivers,
@@ -667,21 +573,18 @@ func (e *Engine) Optimize(in OptimizeInput) (OptimizeView, error) {
 	if in.Budget > 0 {
 		baseOpt.Budget = in.Budget
 	}
-	withChip := func(chip string) optimize.Options {
-		o := baseOpt
-		switch chip {
-		case "wildcard":
-			o.Wildcard = true
-		case "limitless":
-			o.Limitless = true
-		case "3x":
-			o.ExtraBoost = true
-		}
-		return o
+	noNegative := in.Chip == chipNoNegative
+	samples := sim.Samples
+	if noNegative {
+		samples = sim.SamplesNN
 	}
-	noNegative := in.Chip == "nonegative"
-	assets, points := assetsFor(noNegative)
-	teams := optimize.Best(assets, withChip(in.Chip))
+	assets, points := e.optimizerAssets(sim, func(p *model.Projection) float64 {
+		if noNegative {
+			return p.MeanNN
+		}
+		return riskPoints(p, in.Risk)
+	})
+	teams := optimize.Best(assets, withChip(baseOpt, in.Chip))
 
 	current := map[string]bool{}
 	for _, id := range in.Team {
@@ -689,12 +592,12 @@ func (e *Engine) Optimize(in OptimizeInput) (OptimizeView, error) {
 	}
 	view := OptimizeView{
 		Round: target.Round, Name: target.Name, Risk: in.Risk, Chip: in.Chip, Budget: baseOpt.Budget,
-		Projection: e.projectionView(target, sim, cond),
+		Projection: e.projectionView(&target, sim, cond),
 	}
 	view.Projection.QualiFromData, view.Projection.GridFromData, view.Projection.SprintFromData, view.Projection.SprintGridFromData = k.quali, k.grid, k.sprint, k.sprintGrid
-	for _, t := range teams {
-		tv := teamView(t, current)
-		if s := teamSamples(sim, t, noNegative); len(s) > 0 {
+	for i := range teams {
+		tv := teamView(&teams[i], current)
+		if s := teamSamples(sim.Sims, samples, &teams[i]); len(s) > 0 {
 			p := model.Summarize(s)
 			tv.P10, tv.P50, tv.P90 = p.P10, p.P50, p.P90
 		}
@@ -702,150 +605,195 @@ func (e *Engine) Optimize(in OptimizeInput) (OptimizeView, error) {
 	}
 
 	// Value every chip against the best team without a chip.
-	plainAssets, _ := assetsFor(false)
+	plainAssets, _ := e.optimizerAssets(sim, func(p *model.Projection) float64 { return riskPoints(p, in.Risk) })
 	var base optimize.Team
 	if in.Chip == "" && len(teams) > 0 {
 		base = teams[0]
-	} else if bt := optimize.Best(plainAssets, withChip("")); len(bt) > 0 {
+	} else if bt := optimize.Best(plainAssets, withChip(baseOpt, "")); len(bt) > 0 {
 		base = bt[0]
 	}
 	if len(base.Drivers) > 0 {
-		view.Chips = e.chipValues(target, sim, cond, base, plainAssets, withChip, assetsFor, baseOpt)
+		cv := chipValuer{e: e, target: &target, sim: sim, cond: cond, base: &base, plainAssets: plainAssets, baseOpt: baseOpt}
+		view.Chips = cv.values()
 	}
-
-	// Score the current team as-is, with the Boost on its best driver.
-	if len(in.Team) > 0 {
-		best := -1e18
-		for _, id := range in.Team {
-			view.CurrentScore += points[id]
-			for _, a := range e.data.Assets {
-				if a.ID == id && a.Kind == dataset.KindDriver && points[id] > best {
-					best = points[id]
-				}
-			}
-		}
-		if best > -1e18 {
-			view.CurrentScore += best
-		}
-	}
+	view.CurrentScore = e.currentScore(in.Team, points)
 	return view, nil
 }
 
-// chipValues computes the expected gain of each chip against the base
-// team. The caller holds the read lock.
-func (e *Engine) chipValues(target dataset.Round, sim model.SimResult, cond Conditions, base optimize.Team,
-	plainAssets []optimize.Asset, withChip func(string) optimize.Options,
-	assetsFor func(bool) ([]optimize.Asset, map[string]float64), baseOpt optimize.Options) []ChipValue {
+// The chip names of OptimizeInput.Chip and ChipValue.Chip.
+const (
+	chipWildcard   = "wildcard"
+	chipLimitless  = "limitless"
+	chipExtraBoost = "3x"
+	chipNoNegative = "nonegative"
+)
 
-	baseScore := base.Score
+// riskPoints returns the projection quantile that a risk mode optimizes.
+func riskPoints(p *model.Projection, risk string) float64 {
+	switch risk {
+	case "p10":
+		return p.P10
+	case "p90":
+		return p.P90
+	default:
+		return p.Mean
+	}
+}
+
+// withChip returns the optimizer options with a chip played.
+func withChip(o optimize.Options, chip string) optimize.Options {
+	switch chip {
+	case chipWildcard:
+		o.Wildcard = true
+	case chipLimitless:
+		o.Limitless = true
+	case chipExtraBoost:
+		o.ExtraBoost = true
+	}
+	return o
+}
+
+// chipValuer computes the expected gain of each chip against the base team.
+// The caller holds the read lock.
+type chipValuer struct {
+	e           *Engine
+	target      *dataset.Round
+	sim         model.SimResult
+	cond        Conditions
+	base        *optimize.Team
+	plainAssets []optimize.Asset
+	baseOpt     optimize.Options
+}
+
+// values returns the value of each chip, the largest gain first.
+func (c *chipValuer) values() []ChipValue {
+	baseScore := c.base.Score
 	var out []ChipValue
 
 	// No Negative: the same team scored with every negative category
 	// floored at zero.
-	nnSamples := teamSamples(sim, base, true)
-	plainSamples := teamSamples(sim, base, false)
+	nnSamples := teamSamples(c.sim.Sims, c.sim.SamplesNN, c.base)
+	plainSamples := teamSamples(c.sim.Sims, c.sim.Samples, c.base)
 	out = append(out, ChipValue{
-		Chip: "nonegative", Label: "No Negative", Available: true,
+		Chip: chipNoNegative, Label: "No Negative", Available: true,
 		Gain: mean(nnSamples) - mean(plainSamples),
 		Note: "Floors every negative scoring category at zero for each asset on the team.",
 	})
 
 	// x3 Boost: the best team with a tripled driver and the Boost on
 	// another.
-	if bt := optimize.Best(plainAssets, withChip("3x")); len(bt) > 0 {
+	if bt := optimize.Best(c.plainAssets, withChip(c.baseOpt, chipExtraBoost)); len(bt) > 0 {
 		out = append(out, ChipValue{
-			Chip: "3x", Label: "x3 Boost", Available: true, Gain: bt[0].Score - baseScore,
+			Chip: chipExtraBoost, Label: "x3 Boost", Available: true, Gain: bt[0].Score - baseScore,
 			Note: "Triples one driver; the regular Boost moves to another.",
 		})
 	}
 
 	// Autopilot: the Boost lands on the best actual scorer.
 	out = append(out, ChipValue{
-		Chip: "autopilot", Label: "Autopilot", Available: true, Gain: autopilotGain(sim, base),
+		Chip: "autopilot", Label: "Autopilot", Available: true, Gain: autopilotGain(c.sim, c.base),
 		Note: "The Boost moves to your top scorer after the race.",
 	})
 
 	// Wildcard and Limitless: what unlimited transfers or no cost cap add.
-	hasTeam := len(baseOpt.CurrentTeam) > 0
-	if bt := optimize.Best(plainAssets, withChip("wildcard")); len(bt) > 0 {
-		cv := ChipValue{Chip: "wildcard", Label: "Wildcard", Available: hasTeam, Gain: bt[0].Score - baseScore,
-			Note: "Unlimited transfers within the cost cap."}
+	hasTeam := len(c.baseOpt.CurrentTeam) > 0
+	if bt := optimize.Best(c.plainAssets, withChip(c.baseOpt, chipWildcard)); len(bt) > 0 {
+		cv := ChipValue{
+			Chip: chipWildcard, Label: "Wildcard", Available: hasTeam, Gain: bt[0].Score - baseScore,
+			Note: "Unlimited transfers within the cost cap.",
+		}
 		if !hasTeam {
 			cv.Note = "Enter your current team to value unlimited transfers."
 			cv.Gain = 0
 		}
 		out = append(out, cv)
 	}
-	if bt := optimize.Best(plainAssets, withChip("limitless")); len(bt) > 0 {
+	if bt := optimize.Best(c.plainAssets, withChip(c.baseOpt, chipLimitless)); len(bt) > 0 {
 		out = append(out, ChipValue{
-			Chip: "limitless", Label: "Limitless", Available: true, Gain: bt[0].Score - baseScore,
+			Chip: chipLimitless, Label: "Limitless", Available: true, Gain: bt[0].Score - baseScore,
 			Note: "No cost cap and unlimited transfers for one round; the team restores after.",
 		})
 	}
+	out = append(out, c.finalFix())
 
-	// Final Fix: one driver swap after qualifying. The incoming driver
-	// scores the race only; the outgoing driver keeps the qualifying
-	// points. Only valued once the qualifying result is known.
+	slices.SortStableFunc(out, func(a, b ChipValue) int { return cmp.Compare(b.Gain, a.Gain) })
+	return out
+}
+
+// finalFix values one driver swap after qualifying. The incoming driver
+// scores the race only; the outgoing driver keeps the qualifying points.
+// The chip has a value only once the qualifying result is known.
+func (c *chipValuer) finalFix() ChipValue {
 	ff := ChipValue{Chip: "finalfix", Label: "Final Fix", Note: "Available after qualifying: swap one driver before the race."}
-	if len(cond.Quali) > 0 && !target.HasResults {
-		qualiPts := func(id string) float64 {
-			for _, a := range e.data.Assets {
-				if a.ID == id {
-					for i, tla := range cond.Quali {
-						if strings.EqualFold(tla, a.TLA) {
-							if i < len(e.cfg.QualiPoints) {
-								return float64(e.cfg.QualiPoints[i])
-							}
-							return 0
-						}
-					}
-					return float64(e.cfg.QualiNoTime)
-				}
+	if len(c.cond.Quali) == 0 || c.target.HasResults {
+		return ff
+	}
+	held := map[string]bool{}
+	var cost float64
+	for i := range c.base.Drivers {
+		held[c.base.Drivers[i].ID] = true
+		cost += c.base.Drivers[i].Price
+	}
+	for i := range c.base.Constructors {
+		cost += c.base.Constructors[i].Price
+	}
+	spare := c.baseOpt.Budget - cost
+	bestGain := 0.0
+	for i := range c.base.Drivers {
+		outD := &c.base.Drivers[i]
+		mult := 1.0
+		if outD.ID == c.base.CaptainID {
+			mult = 2
+		}
+		for j := range c.plainAssets {
+			inA := &c.plainAssets[j]
+			if inA.Kind != string(dataset.KindDriver) || held[inA.ID] || inA.Price > outD.Price+spare+1e-9 {
+				continue
+			}
+			gain := (c.raceLeg(inA.ID) - c.raceLeg(outD.ID)) * mult
+			if gain > bestGain {
+				bestGain, ff.OutID, ff.InID = gain, outD.ID, inA.ID
+			}
+		}
+	}
+	ff.Available = true
+	ff.Gain = bestGain
+	if ff.InID == "" {
+		ff.Note = "No swap improves the race-only projection. Keep the chip."
+	} else {
+		ff.Note = "The incoming driver scores the race only; the outgoing driver keeps qualifying points."
+	}
+	return ff
+}
+
+// raceLeg returns the projected points of an asset without its qualifying
+// points.
+func (c *chipValuer) raceLeg(id string) float64 {
+	p, _ := c.sim.ByID(id)
+	return p.Mean - c.qualiPts(id)
+}
+
+// qualiPts returns the qualifying points of an asset in the known
+// qualifying order.
+func (c *chipValuer) qualiPts(id string) float64 {
+	cfg := &c.e.cfg
+	for i := range c.e.data.Assets {
+		a := &c.e.data.Assets[i]
+		if a.ID != id {
+			continue
+		}
+		for pos, tla := range c.cond.Quali {
+			if !strings.EqualFold(tla, a.TLA) {
+				continue
+			}
+			if pos < len(cfg.QualiPoints) {
+				return float64(cfg.QualiPoints[pos])
 			}
 			return 0
 		}
-		raceLeg := func(id string) float64 {
-			p, _ := sim.ByID(id)
-			return p.Mean - qualiPts(id)
-		}
-		held := map[string]bool{}
-		var cost float64
-		for _, d := range base.Drivers {
-			held[d.ID] = true
-			cost += d.Price
-		}
-		for _, c := range base.Constructors {
-			cost += c.Price
-		}
-		spare := baseOpt.Budget - cost
-		bestGain := 0.0
-		for _, outD := range base.Drivers {
-			mult := 1.0
-			if outD.ID == base.CaptainID {
-				mult = 2
-			}
-			for _, inA := range plainAssets {
-				if inA.Kind != "driver" || held[inA.ID] || inA.Price > outD.Price+spare+1e-9 {
-					continue
-				}
-				gain := (raceLeg(inA.ID) - raceLeg(outD.ID)) * mult
-				if gain > bestGain {
-					bestGain, ff.OutID, ff.InID = gain, outD.ID, inA.ID
-				}
-			}
-		}
-		ff.Available = true
-		ff.Gain = bestGain
-		if ff.InID == "" {
-			ff.Note = "No swap improves the race-only projection. Keep the chip."
-		} else {
-			ff.Note = "The incoming driver scores the race only; the outgoing driver keeps qualifying points."
-		}
+		return float64(cfg.QualiNoTime)
 	}
-	out = append(out, ff)
-
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Gain > out[j].Gain })
-	return out
+	return 0
 }
 
 func mean(v []float64) float64 {
@@ -918,89 +866,111 @@ type ReviewView struct {
 func (e *Engine) Review(in ReviewInput) (ReviewView, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	completed := e.data.CompletedRounds()
-	if len(completed) == 0 {
-		return ReviewView{}, fmt.Errorf("no completed rounds")
-	}
-	target := completed[len(completed)-1]
-	if in.Round > 0 {
-		found := false
-		for _, c := range completed {
-			if c.Round == in.Round {
-				target, found = c, true
-			}
-		}
-		if !found {
-			return ReviewView{}, fmt.Errorf("round %d has no results", in.Round)
-		}
+	target, err := e.finishedRound(in.Round)
+	if err != nil {
+		return ReviewView{}, err
 	}
 	cond, _ := withKnownWeekend(target, Conditions{})
 	sim := e.simulate(target, in.Sims, in.Seed, cond)
 
-	held := map[string]bool{}
+	r := reviewer{in: &in, held: map[string]bool{}, bestHeld: math.Inf(-1)}
 	for _, id := range in.Team {
-		held[id] = true
+		r.held[id] = true
 	}
-	v := ReviewView{Round: target.Round, Name: target.Name, HasSprint: target.HasSprint, Sims: sim.Sims,
-		Provisional: target.Provisional(time.Now().UTC())}
-	var drivers, inRange float64
-	bestHeld := math.Inf(-1)
-	for _, a := range e.data.Assets {
-		h, ok := a.RoundHistory(target.Round)
-		if !ok {
-			continue
-		}
-		p, ok := sim.ByID(a.ID)
-		if !ok {
-			continue
-		}
-		ra := ReviewAsset{
-			ID: a.ID, Name: a.Name, Kind: string(a.Kind), TLA: a.TLA, TeamName: teamName(a),
-			Price: h.Price, Ownership: h.Ownership,
-			Projected: p.Mean, SD: p.SD, P10: p.P10, P90: p.P90, Actual: h.Points,
-			Delta: h.Points - p.Mean, Held: held[a.ID],
-		}
-		if p.SD > 0 {
-			ra.Z = ra.Delta / p.SD
-		}
-		ra.InRange = h.Points >= p.P10 && h.Points <= p.P90
-		if a.Kind == dataset.KindDriver {
-			drivers++
-			v.DriverMAE += math.Abs(ra.Delta)
-			if ra.InRange {
-				inRange++
-			}
-			if held[a.ID] && (in.Captain == a.ID || (in.Captain == "" && p.Mean > bestHeld)) {
-				if in.Captain == "" {
-					bestHeld = p.Mean
-				}
-				v.CaptainID = a.ID
-			}
-		}
-		if held[a.ID] {
-			v.TeamProjected += p.Mean
-			v.TeamActual += h.Points
-		}
-		v.Assets = append(v.Assets, ra)
+	r.v = ReviewView{
+		Round: target.Round, Name: target.Name, HasSprint: target.HasSprint, Sims: sim.Sims,
+		Provisional: target.Provisional(time.Now().UTC()),
 	}
-	if drivers > 0 {
-		v.Coverage = inRange / drivers
-		v.DriverMAE /= drivers
+	for i := range e.data.Assets {
+		r.add(&e.data.Assets[i], target.Round, sim)
 	}
-	if v.CaptainID != "" {
-		for _, ra := range v.Assets {
-			if ra.ID == v.CaptainID {
-				v.TeamProjected += ra.Projected
-				v.TeamActual += ra.Actual
-			}
-		}
-	}
-	sort.Slice(v.Assets, func(i, j int) bool { return math.Abs(v.Assets[i].Delta) > math.Abs(v.Assets[j].Delta) })
-
-	if hv, err := e.hindsight(target, 1); err == nil && len(hv.Teams) > 0 {
+	v := r.finish()
+	if hv := e.bestTeams(&target, 1); len(hv.Teams) > 0 {
 		v.HindsightPts = hv.Teams[0].Score
 	}
 	return v, nil
+}
+
+// reviewer accumulates the review of one round.
+type reviewer struct {
+	in   *ReviewInput
+	held map[string]bool
+	v    ReviewView
+	// drivers and inRange count the drivers and the drivers inside
+	// P10–P90.
+	drivers, inRange float64
+	// bestHeld is the best projected points of a held driver.
+	bestHeld float64
+}
+
+// add compares the projection of one asset with its official points.
+func (r *reviewer) add(a *dataset.Asset, round int, sim model.SimResult) {
+	h, ok := a.RoundHistory(round)
+	if !ok {
+		return
+	}
+	p, ok := sim.ByID(a.ID)
+	if !ok {
+		return
+	}
+	ra := ReviewAsset{
+		ID: a.ID, Name: a.Name, Kind: string(a.Kind), TLA: a.TLA, TeamName: teamName(a),
+		Price: h.Price, Ownership: h.Ownership,
+		Projected: p.Mean, SD: p.SD, P10: p.P10, P90: p.P90, Actual: h.Points,
+		Delta: h.Points - p.Mean, Held: r.held[a.ID],
+	}
+	if p.SD > 0 {
+		ra.Z = ra.Delta / p.SD
+	}
+	ra.InRange = h.Points >= p.P10 && h.Points <= p.P90
+	if a.Kind == dataset.KindDriver {
+		r.addDriver(a.ID, &ra)
+	}
+	if r.held[a.ID] {
+		r.v.TeamProjected += p.Mean
+		r.v.TeamActual += h.Points
+	}
+	r.v.Assets = append(r.v.Assets, ra)
+}
+
+// addDriver adds a driver to the accuracy measures, and picks the captain:
+// the given one, or else the best projected held driver.
+func (r *reviewer) addDriver(id string, ra *ReviewAsset) {
+	r.drivers++
+	r.v.DriverMAE += math.Abs(ra.Delta)
+	if ra.InRange {
+		r.inRange++
+	}
+	if !r.held[id] {
+		return
+	}
+	switch {
+	case r.in.Captain == id:
+		r.v.CaptainID = id
+	case r.in.Captain == "" && ra.Projected > r.bestHeld:
+		r.bestHeld = ra.Projected
+		r.v.CaptainID = id
+	}
+}
+
+// finish turns the sums into means, adds the captain's Boost to the team
+// totals, and orders the assets by the size of their error.
+func (r *reviewer) finish() ReviewView {
+	v := r.v
+	if r.drivers > 0 {
+		v.Coverage = r.inRange / r.drivers
+		v.DriverMAE /= r.drivers
+	}
+	if v.CaptainID != "" {
+		for i := range v.Assets {
+			if v.Assets[i].ID == v.CaptainID {
+				v.TeamProjected += v.Assets[i].Projected
+				v.TeamActual += v.Assets[i].Actual
+			}
+		}
+	}
+	slices.SortFunc(v.Assets, func(a, b ReviewAsset) int { return cmp.Compare(math.Abs(b.Delta), math.Abs(a.Delta)) })
+	return v
 }
 
 // --- prices -----------------------------------------------------------------
@@ -1033,7 +1003,7 @@ func (e *Engine) Backtest(sims int) backtest.Report {
 		return rep
 	}
 	e.mu.RLock()
-	rep = backtest.Run(e.data, e.cfg, sims, 1)
+	rep = backtest.Run(e.data, e.cfg, backtest.Options{Sims: sims, Seed: 1, GridInfluence: model.DefaultGridInfluence})
 	e.mu.RUnlock()
 	e.cacheMu.Lock()
 	e.backtestCache[sims] = rep
@@ -1055,33 +1025,162 @@ type HindsightView struct {
 func (e *Engine) Hindsight(round, top int) (HindsightView, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	completed := e.data.CompletedRounds()
-	if len(completed) == 0 {
-		return HindsightView{}, fmt.Errorf("no completed rounds")
+	target, err := e.finishedRound(round)
+	if err != nil {
+		return HindsightView{}, err
 	}
-	target := completed[len(completed)-1]
-	if round > 0 {
-		found := false
-		for _, c := range completed {
-			if c.Round == round {
-				target, found = c, true
-			}
-		}
-		if !found {
-			return HindsightView{}, fmt.Errorf("round %d has no results", round)
-		}
-	}
-	return e.hindsight(target, top)
+	return e.bestTeams(&target, top), nil
 }
 
-// hindsight enumerates the best teams for a finished round. The caller
-// holds the read lock.
-func (e *Engine) hindsight(target dataset.Round, top int) (HindsightView, error) {
+func (e *Engine) resolveRound(round int) (dataset.Round, error) {
+	if round == 0 {
+		next, ok := e.data.NextRound()
+		if !ok {
+			return dataset.Round{}, ErrSeasonComplete
+		}
+		return next, nil
+	}
+	for i := range e.data.Rounds {
+		if e.data.Rounds[i].Round == round {
+			return e.data.Rounds[i], nil
+		}
+	}
+	return dataset.Round{}, xerr.New(ErrUnknownRound, "round %d is not on the calendar", round)
+}
+
+// simulate returns a cached or fresh simulation. The caller holds the read
+// lock.
+func (e *Engine) simulate(target dataset.Round, sims int, seed uint64, cond Conditions) model.SimResult {
+	if sims <= 0 {
+		sims = 20000
+	}
+	if seed == 0 {
+		seed = 1
+	}
+	key := fmt.Sprintf("%d|%d|%d|%s", target.Round, sims, seed, cond.key())
+	e.cacheMu.Lock()
+	res, ok := e.simCache[key]
+	e.cacheMu.Unlock()
+	if ok {
+		return res
+	}
+	m := model.Fit(e.data, e.cfg, target.Round-1)
+	res = m.SimulateWith(target.Round, target.HasSprint, sims, seed, cond.toModel())
+	e.cacheMu.Lock()
+	e.simCache[key] = res
+	e.cacheMu.Unlock()
+	return res
+}
+
+func (e *Engine) projectionView(target *dataset.Round, sim model.SimResult, cond Conditions) ProjectionView {
+	v := ProjectionView{Round: target.Round, Name: target.Name, HasSprint: target.HasSprint, Sims: sim.Sims, Conditions: cond}
+	for i := range e.data.Assets {
+		a := &e.data.Assets[i]
+		p, ok := sim.ByID(a.ID)
+		if !ok {
+			continue
+		}
+		latest, _ := a.Latest()
+		var sum, n float64
+		for j := range a.History {
+			if h := &a.History[j]; h.Gameday < target.Round {
+				sum += h.Points
+				n++
+			}
+		}
+		ap := AssetProjection{
+			ID: a.ID, Name: a.Name, Kind: string(a.Kind), TLA: a.TLA, TeamID: a.TeamID, TeamName: teamName(a),
+			Price: latest.Price, Ownership: latest.Ownership,
+			Mean: p.Mean, SD: p.SD, P10: p.P10, P50: p.P50, P90: p.P90,
+		}
+		if h, ok := a.RoundHistory(target.Round - 1); ok {
+			ap.LastPts = h.Points
+		}
+		if n > 0 {
+			ap.AvgPts = sum / n
+		}
+		if target.HasResults {
+			if h, ok := a.RoundHistory(target.Round); ok {
+				ap.Actual, ap.HasActual = h.Points, true
+			}
+		}
+		v.Assets = append(v.Assets, ap)
+	}
+	slices.SortFunc(v.Assets, func(a, b AssetProjection) int { return cmp.Compare(b.Mean, a.Mean) })
+	return v
+}
+
+// optimizerAssets builds the optimizer's asset list from the projection of
+// each selectable asset, with the points that value returns. It also
+// returns the points per asset ID. The caller holds the read lock.
+func (e *Engine) optimizerAssets(sim model.SimResult, value func(*model.Projection) float64) (assets []optimize.Asset, points map[string]float64) {
+	points = map[string]float64{}
+	for i := range e.data.Assets {
+		a := &e.data.Assets[i]
+		if !e.data.Selectable(*a) {
+			continue
+		}
+		h, _ := a.Latest()
+		p, ok := sim.ByID(a.ID)
+		if !ok {
+			continue
+		}
+		v := value(&p)
+		points[a.ID] = v
+		assets = append(assets, optimize.Asset{
+			ID: a.ID, Name: a.Name, Kind: string(a.Kind), Price: h.Price, Points: v,
+		})
+	}
+	return assets, points
+}
+
+// currentScore returns the projected score of the team as-is, with the
+// Boost on its best driver. The caller holds the read lock.
+func (e *Engine) currentScore(team []string, points map[string]float64) float64 {
+	score := 0.0
+	best := -1e18
+	for _, id := range team {
+		score += points[id]
+		for i := range e.data.Assets {
+			a := &e.data.Assets[i]
+			if a.ID == id && a.Kind == dataset.KindDriver && points[id] > best {
+				best = points[id]
+			}
+		}
+	}
+	if best > -1e18 {
+		score += best
+	}
+	return score
+}
+
+// finishedRound returns a round with race results, or the latest one when
+// round is zero. The caller holds the read lock.
+func (e *Engine) finishedRound(round int) (dataset.Round, error) {
+	completed := e.data.CompletedRounds()
+	if len(completed) == 0 {
+		return dataset.Round{}, ErrNoResults
+	}
+	if round == 0 {
+		return completed[len(completed)-1], nil
+	}
+	for i := range completed {
+		if completed[i].Round == round {
+			return completed[i], nil
+		}
+	}
+	return dataset.Round{}, xerr.New(ErrNoResults, "round %d has no results", round)
+}
+
+// bestTeams enumerates the best teams for a finished round by official
+// points. The caller holds the read lock.
+func (e *Engine) bestTeams(target *dataset.Round, top int) HindsightView {
 	if top <= 0 {
 		top = 5
 	}
 	var assets []optimize.Asset
-	for _, a := range e.data.Assets {
+	for i := range e.data.Assets {
+		a := &e.data.Assets[i]
 		h, ok := a.RoundHistory(target.Round)
 		if !ok {
 			continue
@@ -1093,8 +1192,8 @@ func (e *Engine) hindsight(target dataset.Round, top int) (HindsightView, error)
 		TopN: top,
 	})
 	v := HindsightView{Round: target.Round, Name: target.Name}
-	for _, t := range teams {
-		v.Teams = append(v.Teams, teamView(t, nil))
+	for i := range teams {
+		v.Teams = append(v.Teams, teamView(&teams[i], nil))
 	}
-	return v, nil
+	return v
 }

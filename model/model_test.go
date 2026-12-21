@@ -42,7 +42,7 @@ func syntheticSeason() dataset.Data {
 		}
 		d.Assets = append(d.Assets, a)
 	}
-	for t := 0; t < 3; t++ {
+	for t := range 3 {
 		a := dataset.Asset{
 			ID: fmt.Sprintf("c%d", t), Kind: dataset.KindConstructor,
 			Name: fmt.Sprintf("Team%d", t), TeamID: fmt.Sprintf("t%d", t),

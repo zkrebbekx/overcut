@@ -4,21 +4,24 @@
 package main
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
-
-	"net/http"
 
 	"github.com/zkrebbekx/overcut/backtest"
 	"github.com/zkrebbekx/overcut/internal/dataset"
 	"github.com/zkrebbekx/overcut/internal/engine"
 	"github.com/zkrebbekx/overcut/internal/server"
+	"github.com/zkrebbekx/overcut/internal/xerr"
 	"github.com/zkrebbekx/overcut/model"
 	"github.com/zkrebbekx/overcut/optimize"
 	"github.com/zkrebbekx/overcut/price"
@@ -129,31 +132,25 @@ func cmdSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	c := addCommon(fs)
 	whenDue := fs.Bool("when-due", false, "sync only when a session ended recently or the data is stale")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	var prev *dataset.Data
 	if existing, err := dataset.Load(c.dataPath()); err == nil {
 		prev = &existing
-		if *whenDue {
-			reason, due := existing.Due(time.Now().UTC())
-			if !due {
-				fmt.Printf("skip: %s\n", reason)
-				if r, name, start, ok := existing.NextSession(time.Now().UTC()); ok {
-					fmt.Printf("next: round %d %s at %s\n", r, name, start.Format(time.RFC3339))
-				}
-				return nil
-			}
-			fmt.Printf("due: %s\n", reason)
+		if *whenDue && !reportDue(&existing, time.Now().UTC()) {
+			return nil
 		}
 	}
 
 	fmt.Printf("syncing season %d…\n", c.season)
-	d, err := dataset.Sync(c.season, prev)
+	d, err := dataset.Sync(context.Background(), c.season, prev)
 	if err != nil {
 		return err
 	}
-	for _, r := range d.Rounds {
-		if r.Provisional(time.Now().UTC()) {
+	for i := range d.Rounds {
+		if r := &d.Rounds[i]; r.Provisional(time.Now().UTC()) {
 			fmt.Printf("round %d points are provisional (seen %s)\n", r.Round, r.PointsSeenAt.Format(time.RFC3339))
 		}
 	}
@@ -165,20 +162,45 @@ func cmdSync(args []string) error {
 	return nil
 }
 
+// reportDue prints whether a sync is due and why, and the next session
+// when it is not. It returns true when a sync is due.
+func reportDue(d *dataset.Data, now time.Time) bool {
+	reason, due := d.Due(now)
+	if due {
+		fmt.Printf("due: %s\n", reason)
+		return true
+	}
+	fmt.Printf("skip: %s\n", reason)
+	if next, ok := d.NextSession(now); ok {
+		fmt.Printf("next: round %d %s at %s\n", next.Round, next.Name, next.Start.Format(time.RFC3339))
+	}
+	return false
+}
+
+// The errors that the commands return.
+var (
+	errUnknownRound   = errors.New("the round is not on the calendar")
+	errSeasonComplete = errors.New("the season is complete; pass -round to project a past round")
+	errUnknownAsset   = errors.New("unknown asset")
+	errUnknownChip    = errors.New("unknown chip")
+	errNoTeam         = errors.New("no legal team fits the budget")
+	errNoBacktest     = errors.New("not enough completed rounds to backtest")
+)
+
 // nextOrRound resolves the target round: the given round, or the next
 // round without results.
 func nextOrRound(d dataset.Data, round int) (dataset.Round, error) {
 	if round > 0 {
-		for _, r := range d.Rounds {
-			if r.Round == round {
-				return r, nil
+		for i := range d.Rounds {
+			if d.Rounds[i].Round == round {
+				return d.Rounds[i], nil
 			}
 		}
-		return dataset.Round{}, fmt.Errorf("round %d is not on the calendar", round)
+		return dataset.Round{}, xerr.New(errUnknownRound, "round %d is not on the calendar", round)
 	}
 	r, ok := d.NextRound()
 	if !ok {
-		return dataset.Round{}, fmt.Errorf("the season is complete; pass -round to project a past round")
+		return dataset.Round{}, errSeasonComplete
 	}
 	return r, nil
 }
@@ -190,7 +212,9 @@ func cmdProject(args []string) error {
 	round := fs.Int("round", 0, "round to project (default: next)")
 	seed := fs.Uint64("seed", 1, "random seed")
 	cond := condFlags(fs)
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -221,24 +245,52 @@ func cmdProject(args []string) error {
 	}
 	var rows []row
 	for _, p := range sim.Assets {
-		for _, a := range d.Assets {
-			if a.ID == p.AssetID {
-				if h, ok := a.Latest(); ok {
+		for i := range d.Assets {
+			if d.Assets[i].ID == p.AssetID {
+				if h, ok := d.Assets[i].Latest(); ok {
 					rows = append(rows, row{p, h.Price, h.Ownership})
 				}
 			}
 		}
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].p.Mean > rows[j].p.Mean })
+	slices.SortFunc(rows, func(a, b row) int { return cmp.Compare(b.p.Mean, a.p.Mean) })
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ASSET\tKIND\tPRICE\txPTS\tP10\tP50\tP90\tPTS/$M\tOWN%")
+	t := newTable("ASSET\tKIND\tPRICE\txPTS\tP10\tP50\tP90\tPTS/$M\tOWN%")
 	for _, r := range rows {
-		fmt.Fprintf(w, "%s\t%s\t%.1f\t%.1f\t%.0f\t%.0f\t%.0f\t%.2f\t%.0f\n",
+		t.rowf("%s\t%s\t%.1f\t%.1f\t%.0f\t%.0f\t%.0f\t%.2f\t%.0f\n",
 			r.p.Name, r.p.Kind, r.price, r.p.Mean, r.p.P10, r.p.P50, r.p.P90,
 			r.p.Mean/r.price, r.own)
 	}
-	return w.Flush()
+	return t.flush()
+}
+
+// table writes aligned columns to stdout. It keeps the first write error
+// and returns it from flush.
+type table struct {
+	w   *tabwriter.Writer
+	err error
+}
+
+// newTable returns a table with a header line.
+func newTable(header string) *table {
+	t := &table{w: tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)}
+	t.rowf("%s\n", header)
+	return t
+}
+
+// rowf writes one formatted line.
+func (t *table) rowf(format string, args ...any) {
+	if t.err == nil {
+		_, t.err = fmt.Fprintf(t.w, format, args...)
+	}
+}
+
+// flush writes the aligned table and returns the first error.
+func (t *table) flush() error {
+	if err := t.w.Flush(); t.err == nil {
+		t.err = err
+	}
+	return t.err
 }
 
 // condFlags registers the known-weekend flags shared by project and
@@ -260,7 +312,7 @@ func condFlags(fs *flag.FlagSet) func() model.Conditions {
 
 func splitTLAs(s string) []string {
 	var out []string
-	for _, tok := range strings.Split(s, ",") {
+	for tok := range strings.SplitSeq(s, ",") {
 		tok = strings.ToUpper(strings.TrimSpace(tok))
 		if tok != "" {
 			out = append(out, tok)
@@ -289,13 +341,14 @@ func resolveTeam(d dataset.Data, team string) ([]string, error) {
 		return nil, nil
 	}
 	var ids []string
-	for _, tok := range strings.Split(team, ",") {
+	for tok := range strings.SplitSeq(team, ",") {
 		tok = strings.TrimSpace(tok)
 		if tok == "" {
 			continue
 		}
 		id := ""
-		for _, a := range d.Assets {
+		for i := range d.Assets {
+			a := &d.Assets[i]
 			if a.Kind == dataset.KindDriver && strings.EqualFold(a.TLA, tok) {
 				id = a.ID
 				break
@@ -307,7 +360,7 @@ func resolveTeam(d dataset.Data, team string) ([]string, error) {
 			}
 		}
 		if id == "" {
-			return nil, fmt.Errorf("unknown asset %q (use a driver TLA like VER or a constructor name prefix like McLaren)", tok)
+			return nil, xerr.New(errUnknownAsset, "unknown asset %q (use a driver TLA like VER or a constructor name prefix like McLaren)", tok)
 		}
 		ids = append(ids, id)
 	}
@@ -327,7 +380,9 @@ func cmdOptimize(args []string) error {
 	risk := fs.String("risk", "mean", "mean | p10 | p90")
 	top := fs.Int("top", 5, "teams to show")
 	cond := condFlags(fs)
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -349,33 +404,7 @@ func cmdOptimize(args []string) error {
 	m := model.Fit(d, cfg, target.Round-1)
 	sim := m.SimulateWith(target.Round, target.HasSprint, *sims, *seed, cond())
 
-	pick := func(p model.Projection) float64 {
-		switch *risk {
-		case "p10":
-			return p.P10
-		case "p90":
-			return p.P90
-		default:
-			return p.Mean
-		}
-	}
-
-	var assets []optimize.Asset
-	for _, a := range d.Assets {
-		h, ok := a.Latest()
-		if !ok {
-			continue
-		}
-		p, ok := sim.ByID(a.ID)
-		if !ok {
-			continue
-		}
-		assets = append(assets, optimize.Asset{
-			ID: a.ID, Name: a.Name, Kind: string(a.Kind),
-			Price: h.Price, Points: pick(p),
-		})
-	}
-
+	assets := projectedAssets(&d, &sim, *risk)
 	opt := optimize.Options{
 		Budget:           cfg.Budget,
 		DriverSlots:      cfg.TeamDrivers,
@@ -388,7 +417,62 @@ func cmdOptimize(args []string) error {
 	if *budget > 0 {
 		opt.Budget = *budget
 	}
-	switch *chip {
+	if err := applyChip(&opt, assets, &sim, *chip); err != nil {
+		return err
+	}
+
+	teams := optimize.Best(assets, opt)
+	if len(teams) == 0 {
+		return errNoTeam
+	}
+	fmt.Printf("Round %d — %s — best teams by %s projection\n\n", target.Round, target.Name, *risk)
+	printTeams(teams, current)
+	if opt.ExtraBoost {
+		fmt.Println("\n* = x3 chip, + = regular 2x Boost")
+	} else {
+		fmt.Println("\n* = 2x Boost")
+	}
+	return nil
+}
+
+// projectedAssets returns every asset with a projection, valued at the
+// projection quantile of the risk mode.
+func projectedAssets(d *dataset.Data, sim *model.SimResult, risk string) []optimize.Asset {
+	var assets []optimize.Asset
+	for i := range d.Assets {
+		a := &d.Assets[i]
+		h, ok := a.Latest()
+		if !ok {
+			continue
+		}
+		p, ok := sim.ByID(a.ID)
+		if !ok {
+			continue
+		}
+		assets = append(assets, optimize.Asset{
+			ID: a.ID, Name: a.Name, Kind: string(a.Kind),
+			Price: h.Price, Points: riskPoints(&p, risk),
+		})
+	}
+	return assets
+}
+
+// riskPoints returns the projection quantile that a risk mode optimizes.
+func riskPoints(p *model.Projection, risk string) float64 {
+	switch risk {
+	case "p10":
+		return p.P10
+	case "p90":
+		return p.P90
+	default:
+		return p.Mean
+	}
+}
+
+// applyChip plays a chip: it sets the optimizer options, or for No
+// Negative, values each asset at its mean with negative categories floored.
+func applyChip(opt *optimize.Options, assets []optimize.Asset, sim *model.SimResult, chip string) error {
+	switch chip {
 	case "wildcard":
 		opt.Wildcard = true
 	case "limitless":
@@ -403,18 +487,19 @@ func cmdOptimize(args []string) error {
 		}
 	case "":
 	default:
-		return fmt.Errorf("unknown chip %q", *chip)
+		return xerr.New(errUnknownChip, "unknown chip %q", chip)
 	}
+	return nil
+}
 
-	teams := optimize.Best(assets, opt)
-	if len(teams) == 0 {
-		return fmt.Errorf("no legal team fits the budget")
-	}
-
-	fmt.Printf("Round %d — %s — best teams by %s projection\n\n", target.Round, target.Name, *risk)
-	for i, t := range teams {
+// printTeams prints each team with its boosted drivers marked, and the
+// transfers when a current team was given.
+func printTeams(teams []optimize.Team, current []string) {
+	for i := range teams {
+		t := &teams[i]
 		var parts []string
-		for _, dr := range t.Drivers {
+		for j := range t.Drivers {
+			dr := &t.Drivers[j]
 			mark := ""
 			switch dr.ID {
 			case t.CaptainID:
@@ -424,8 +509,8 @@ func cmdOptimize(args []string) error {
 			}
 			parts = append(parts, dr.Name+mark)
 		}
-		for _, cn := range t.Constructors {
-			parts = append(parts, "["+cn.Name+"]")
+		for j := range t.Constructors {
+			parts = append(parts, "["+t.Constructors[j].Name+"]")
 		}
 		fmt.Printf("#%d  %.1f pts  $%.1fM", i+1, t.Score, t.Cost)
 		if len(current) > 0 {
@@ -433,18 +518,14 @@ func cmdOptimize(args []string) error {
 		}
 		fmt.Printf("\n    %s\n", strings.Join(parts, ", "))
 	}
-	if opt.ExtraBoost {
-		fmt.Println("\n* = x3 chip, + = regular 2x Boost")
-	} else {
-		fmt.Println("\n* = 2x Boost")
-	}
-	return nil
 }
 
 func cmdPrices(args []string) error {
 	fs := flag.NewFlagSet("prices", flag.ExitOnError)
 	c := addCommon(fs)
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -456,12 +537,11 @@ func cmdPrices(args []string) error {
 
 	fmt.Printf("Predicted next price changes (model MAE $%.3fM vs $%.3fM naive, %.0f%% direction hit rate on %d moves)\n\n",
 		rep.MAE, rep.NaiveMAE, rep.Direction*100, rep.Moves)
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ASSET\tKIND\tPRICE\tPREDICTED Δ")
+	t := newTable("ASSET\tKIND\tPRICE\tPREDICTED Δ")
 	for _, p := range preds {
-		fmt.Fprintf(w, "%s\t%s\t%.1f\t%+.2f\n", p.Name, p.Kind, p.Price, p.Change)
+		t.rowf("%s\t%s\t%.1f\t%+.2f\n", p.Name, p.Kind, p.Price, p.Change)
 	}
-	return w.Flush()
+	return t.flush()
 }
 
 func cmdBacktest(args []string) error {
@@ -469,8 +549,10 @@ func cmdBacktest(args []string) error {
 	c := addCommon(fs)
 	sims := fs.Int("sims", 5000, "simulation count per round")
 	seed := fs.Uint64("seed", 1, "random seed")
-	gridInfluence := fs.Float64("grid-influence", model.GridInfluence, "weight of the grid slot in the race finish (calibration)")
-	fs.Parse(args)
+	gridInfluence := fs.Float64("grid-influence", model.DefaultGridInfluence, "weight of the grid slot in the race finish (calibration)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -480,21 +562,21 @@ func cmdBacktest(args []string) error {
 	if err != nil {
 		return err
 	}
-	model.GridInfluence = *gridInfluence
-	rep := backtest.Run(d, cfg, *sims, *seed)
+	rep := backtest.Run(d, cfg, backtest.Options{Sims: *sims, Seed: *seed, GridInfluence: *gridInfluence})
 	if len(rep.Rounds) == 0 {
-		return fmt.Errorf("not enough completed rounds to backtest")
+		return errNoBacktest
 	}
 
 	fmt.Printf("Walk-forward backtest over %d rounds (fit on rounds before each)\n\n", len(rep.Rounds))
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ROUND\tRACE\tDRV MAE\tGRID MAE\tCON MAE\tRANK ρ\tGRID ρ\tMODEL TEAM\tGRID TEAM\tNAIVE TEAM\tHINDSIGHT")
+	t := newTable("ROUND\tRACE\tDRV MAE\tGRID MAE\tCON MAE\tRANK ρ\tGRID ρ\tMODEL TEAM\tGRID TEAM\tNAIVE TEAM\tHINDSIGHT")
 	for _, rr := range rep.Rounds {
-		fmt.Fprintf(w, "%d\t%s\t%.1f\t%.1f\t%.1f\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f\n",
+		t.rowf("%d\t%s\t%.1f\t%.1f\t%.1f\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f\n",
 			rr.Round, rr.Name, rr.DriverMAE, rr.GridDriverMAE, rr.ConsMAE, rr.SpearmanRho, rr.GridSpearmanRho,
 			rr.ModelTeamPts, rr.GridTeamPts, rr.NaiveTeamPts, rr.HindsightTeamPts)
 	}
-	w.Flush()
+	if err := t.flush(); err != nil {
+		return err
+	}
 
 	fmt.Printf("\nDriver points MAE:   model %.1f | with grid known %.1f | last-round baseline %.1f | season-mean baseline %.1f\n",
 		rep.DriverMAE, rep.GridDriverMAE, rep.BaselinePrev, rep.BaselineSeason)
@@ -513,7 +595,9 @@ func cmdReview(args []string) error {
 	round := fs.Int("round", 0, "round (default: latest completed)")
 	team := fs.String("team", "", "team held for the round (TLAs and constructor names)")
 	sims := fs.Int("sims", 20000, "simulation count")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -532,16 +616,18 @@ func cmdReview(args []string) error {
 		return err
 	}
 	fmt.Printf("Round %d — %s — projection (grid known) vs official points\n\n", view.Round, view.Name)
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ASSET\tPROJ\tP10\tP90\tACTUAL\tDELTA\tZ\tHELD")
-	for _, a := range view.Assets {
+	t := newTable("ASSET\tPROJ\tP10\tP90\tACTUAL\tDELTA\tZ\tHELD")
+	for i := range view.Assets {
+		a := &view.Assets[i]
 		held := ""
 		if a.Held {
 			held = "•"
 		}
-		fmt.Fprintf(w, "%s\t%.1f\t%.0f\t%.0f\t%.0f\t%+.1f\t%+.1f\t%s\n", a.Name, a.Projected, a.P10, a.P90, a.Actual, a.Delta, a.Z, held)
+		t.rowf("%s\t%.1f\t%.0f\t%.0f\t%.0f\t%+.1f\t%+.1f\t%s\n", a.Name, a.Projected, a.P10, a.P90, a.Actual, a.Delta, a.Z, held)
 	}
-	w.Flush()
+	if err := t.flush(); err != nil {
+		return err
+	}
 	fmt.Printf("\nDriver MAE %.1f · %.0f%% of drivers inside P10–P90 · hindsight optimum %.0f pts\n", view.DriverMAE, view.Coverage*100, view.HindsightPts)
 	if len(ids) > 0 {
 		fmt.Printf("Your team: projected %.1f, actual %.0f\n", view.TeamProjected, view.TeamActual)
@@ -553,7 +639,9 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	c := addCommon(fs)
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -563,9 +651,16 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := server.New(engine.New(d, cfg), c.dataPath(), web.FS())
+	ui, err := web.FS()
+	if err != nil {
+		return err
+	}
+	srv := server.New(engine.New(d, cfg), c.dataPath(), ui)
 	fmt.Printf("overcut serving on http://%s\n", *addr)
-	return http.ListenAndServe(*addr, srv.Handler())
+	// A projection or a backtest can run for many seconds, so only the
+	// request header has a time limit.
+	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	return hs.ListenAndServe()
 }
 
 func cmdHindsight(args []string) error {
@@ -573,7 +668,9 @@ func cmdHindsight(args []string) error {
 	c := addCommon(fs)
 	round := fs.Int("round", 0, "round (default: latest completed)")
 	top := fs.Int("top", 5, "teams to show")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	d, err := c.loadData()
 	if err != nil {
@@ -583,53 +680,25 @@ func cmdHindsight(args []string) error {
 	if err != nil {
 		return err
 	}
-	completed := d.CompletedRounds()
-	if len(completed) == 0 {
-		return fmt.Errorf("no completed rounds")
+	// The optimizer shows one team for a top count of zero or less.
+	view, err := engine.New(d, cfg).Hindsight(*round, max(*top, 1))
+	if err != nil {
+		return err
 	}
-	target := completed[len(completed)-1]
-	if *round > 0 {
-		found := false
-		for _, r := range completed {
-			if r.Round == *round {
-				target, found = r, true
-			}
-		}
-		if !found {
-			return fmt.Errorf("round %d has no results", *round)
-		}
-	}
-
-	var assets []optimize.Asset
-	for _, a := range d.Assets {
-		h, ok := a.RoundHistory(target.Round)
-		if !ok {
-			continue
-		}
-		assets = append(assets, optimize.Asset{
-			ID: a.ID, Name: a.Name, Kind: string(a.Kind),
-			Price: h.Price, Points: h.Points,
-		})
-	}
-	teams := optimize.Best(assets, optimize.Options{
-		Budget:           cfg.Budget,
-		DriverSlots:      cfg.TeamDrivers,
-		ConstructorSlots: cfg.TeamConstructors,
-		TopN:             *top,
-	})
-
-	fmt.Printf("Round %d — %s — hindsight-optimal teams (official points)\n\n", target.Round, target.Name)
-	for i, t := range teams {
+	fmt.Printf("Round %d — %s — hindsight-optimal teams (official points)\n\n", view.Round, view.Name)
+	for i := range view.Teams {
+		t := &view.Teams[i]
 		var parts []string
-		for _, dr := range t.Drivers {
+		for j := range t.Drivers {
+			dr := &t.Drivers[j]
 			mark := ""
 			if dr.ID == t.CaptainID {
 				mark = "*"
 			}
 			parts = append(parts, fmt.Sprintf("%s%s %.0f", dr.Name, mark, dr.Points))
 		}
-		for _, cn := range t.Constructors {
-			parts = append(parts, fmt.Sprintf("[%s] %.0f", cn.Name, cn.Points))
+		for j := range t.Constructors {
+			parts = append(parts, fmt.Sprintf("[%s] %.0f", t.Constructors[j].Name, t.Constructors[j].Points))
 		}
 		fmt.Printf("#%d  %.0f pts  $%.1fM\n    %s\n", i+1, t.Score, t.Cost, strings.Join(parts, ", "))
 	}

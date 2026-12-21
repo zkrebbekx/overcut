@@ -78,6 +78,8 @@ just ended (or the official grid is due), commits the data, and redeploys.
 
 ## Install locally
 
+overcut needs Go 1.26 or later.
+
 ```bash
 go install github.com/zkrebbekx/overcut/cmd/overcut@latest
 overcut sync          # download the season from public sources
@@ -142,12 +144,34 @@ Three public sources, no authentication:
 
 ```bash
 go test ./...
+golangci-lint run ./...                      # lint the native build
+GOOS=js GOARCH=wasm golangci-lint run ./...  # lint the browser build
+ast-grep scan                                # the project rules
 cd web/app && npm install && npm run dev     # UI with API proxy to :8080
 cd web/app && npm run build                  # refresh the embedded UI
 ```
 
 The UI is React + Vite + Tailwind, embedded into the Go binary from
 `web/dist`. Design notes live in `docs/DESIGN.md`.
+
+CI tests on Go 1.26 and 1.27, and fails on any lint finding. Fix the code.
+Add a `//nolint` or a configuration exception only with a written reason
+next to it.
+
+| Check | What it enforces |
+| --- | --- |
+| `golangci-lint` (`.golangci.yml`, pinned v2.16.0) | Correctness, security, style, modern Go, and complexity limits: gocognit 20, nestif 4, funlen 80 lines or 50 statements. No package-level variables except sentinel errors. CI runs it on the native build and on the `js/wasm` build. |
+| `ast-grep` (`.ast-grep/rules`) | Tests use Given/When/Then `Convey` blocks, with no `t.Run` and no `time.Sleep`. Library code has no `panic`, `context.Background`, `log`, `os.Getenv`, or matching on error text. |
+| `go mod tidy -diff`, `gofmt -s -l`, `go vet`, `go fix -diff` | The module is tidy, the code is formatted, and the modernizers have nothing to change. |
+
+The exceptions that stay, each with its reason next to it:
+
+- The simulation uses `math/rand/v2` with a seed. The same seed must give
+  the same projection, so a cryptographic generator does not apply.
+- `rules.Load` and `dataset.Load` read a path that the caller chooses.
+- The JSON error replies of the server and the WASM module encode a struct
+  of one string, which cannot fail.
+- `cmd/` holds programs: they may print and exit.
 
 ## License
 
