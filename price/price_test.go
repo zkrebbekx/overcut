@@ -13,7 +13,7 @@ import (
 // perfectly: the asset with the best last-three points always gains.
 func priceSeason() dataset.Data {
 	d := dataset.Data{Season: 2026}
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		a := dataset.Asset{
 			ID: fmt.Sprintf("d%d", i), Kind: dataset.KindDriver,
 			Name: fmt.Sprintf("D%d", i), TLA: fmt.Sprintf("D%dX", i), TeamID: "t",

@@ -57,12 +57,12 @@ func TestDue(t *testing.T) {
 		})
 
 		Convey("When the next session is asked for before qualifying", func() {
-			round, name, start, ok := d.NextSession(quali.Add(-time.Hour))
+			next, ok := d.NextSession(quali.Add(-time.Hour))
 			Convey("Then it is round 13 qualifying", func() {
 				So(ok, ShouldBeTrue)
-				So(round, ShouldEqual, 13)
-				So(name, ShouldEqual, "Qualifying")
-				So(start, ShouldEqual, quali)
+				So(next.Round, ShouldEqual, 13)
+				So(next.Name, ShouldEqual, "Qualifying")
+				So(next.Start, ShouldEqual, quali)
 			})
 		})
 	})
@@ -237,8 +237,8 @@ func TestSprintGridOrder(t *testing.T) {
 
 		Convey("When the clock is before and after sprint qualifying starts", func() {
 			Convey("Then the sprint qualifying order is due only after the start", func() {
-				So(sprintQualiDue(r, sq.Add(-time.Minute)), ShouldBeFalse)
-				So(sprintQualiDue(r, sq.Add(time.Minute)), ShouldBeTrue)
+				So(sprintQualiDue(&r, sq.Add(-time.Minute)), ShouldBeFalse)
+				So(sprintQualiDue(&r, sq.Add(time.Minute)), ShouldBeTrue)
 			})
 		})
 

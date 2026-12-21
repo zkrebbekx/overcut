@@ -1,9 +1,10 @@
 package model
 
 import (
+	"cmp"
 	"math"
 	"math/rand/v2"
-	"sort"
+	"slices"
 
 	"github.com/zkrebbekx/overcut/rules"
 )
@@ -76,10 +77,10 @@ type Conditions struct {
 	SprintDNF    map[string]bool
 }
 
-// GridInfluence is the weight of the grid slot in the race finish score.
-// The remainder of the weight goes to season race pace. The value is
-// calibrated on the walk-forward backtest with the grid known.
-var GridInfluence = 0.35
+// DefaultGridInfluence is the default weight of the grid slot in the race
+// finish score. The remainder of the weight goes to season race pace. The
+// value is calibrated on the walk-forward backtest with the grid known.
+const DefaultGridInfluence = 0.35
 
 // Simulate runs a Monte Carlo simulation of one round and returns the
 // fantasy-point distribution per asset. The same seed gives the same
@@ -90,245 +91,304 @@ func (m Model) Simulate(round int, hasSprint bool, sims int, seed uint64) SimRes
 
 // SimulateWith runs Simulate with known weekend conditions.
 func (m Model) SimulateWith(round int, hasSprint bool, sims int, seed uint64, cond Conditions) SimResult {
-	rng := rand.New(rand.NewPCG(seed, uint64(round)))
+	pm := m
+	pm.Drivers = withPractice(m.Drivers, cond.Practice)
+	// The simulation is a seeded Monte Carlo: the same seed must give the
+	// same projection, so it uses a deterministic generator.
+	s := newSimulator(&pm, cond, sims, rand.New(rand.NewPCG(seed, uint64(round)))) //nolint:gosec // G404: reproducible Monte Carlo, not security.
+	s.hasSprint = hasSprint
+	for range sims {
+		s.weekend()
+	}
+	return s.result(round, hasSprint, sims)
+}
 
-	n := len(m.Drivers)
-
-	// Apply the practice prior to the pace estimates.
-	drivers := append([]DriverModel(nil), m.Drivers...)
-	if len(cond.Practice) > 0 {
-		for i := range drivers {
-			if p, ok := cond.Practice[drivers[i].TLA]; ok && p > 0 {
-				drivers[i].QualiMu = 0.5*drivers[i].QualiMu + 0.5*float64(p)
-				drivers[i].RaceMu = 0.5*drivers[i].RaceMu + 0.5*float64(p)
-			}
+// withPractice returns a copy of drivers with the practice prior applied to
+// the pace estimates: half the weight goes to practice and half to form.
+func withPractice(drivers []DriverModel, practice map[string]int) []DriverModel {
+	out := append([]DriverModel(nil), drivers...)
+	for i := range out {
+		if p, ok := practice[out[i].TLA]; ok && p > 0 {
+			out[i].QualiMu = 0.5*out[i].QualiMu + 0.5*float64(p)
+			out[i].RaceMu = 0.5*out[i].RaceMu + 0.5*float64(p)
 		}
 	}
-	m.Drivers = drivers
+	return out
+}
 
-	back := map[string]bool{}
+// simulator holds the state of one Monte Carlo run. Each simulated weekend
+// draws from rng in a fixed order, so the same seed gives the same result.
+type simulator struct {
+	// hasSprint reports that the weekend has a sprint.
+	hasSprint bool
+	m         *Model
+	cond      Conditions
+	rng       *rand.Rand
+	n         int
+	back      map[string]bool
+
+	scores   []float64
+	weekends []rules.DriverWeekend
+
+	samples   map[string][]float64
+	samplesNN map[string][]float64
+}
+
+func newSimulator(m *Model, cond Conditions, sims int, rng *rand.Rand) *simulator {
+	s := &simulator{
+		m:         m,
+		cond:      cond,
+		rng:       rng,
+		n:         len(m.Drivers),
+		back:      map[string]bool{},
+		scores:    make([]float64, len(m.Drivers)),
+		weekends:  make([]rules.DriverWeekend, len(m.Drivers)),
+		samples:   map[string][]float64{},
+		samplesNN: map[string][]float64{},
+	}
 	for _, tla := range cond.BackOfGrid {
-		back[tla] = true
+		s.back[tla] = true
 	}
-
-	// fixedGrid resolves the starting grid from the known conditions
-	// given a qualifying order, or returns nil when nothing is known.
-	fixedGrid := func(qualiPos []int) []int {
-		if len(cond.Grid) == 0 && len(back) == 0 {
-			return nil
-		}
-		grid := make([]int, n)
-		if len(cond.Grid) > 0 {
-			for i, dm := range m.Drivers {
-				if g, ok := cond.Grid[dm.TLA]; ok && g > 0 {
-					grid[i] = g
-				} else {
-					grid[i] = qualiPos[i]
-				}
-			}
-			return grid
-		}
-		// Move the penalized drivers behind the rest, in qualifying order.
-		type slot struct{ idx, key int }
-		slots := make([]slot, n)
-		for i, dm := range m.Drivers {
-			key := qualiPos[i]
-			if back[dm.TLA] {
-				key += 100
-			}
-			slots[i] = slot{i, key}
-		}
-		sort.Slice(slots, func(a, b int) bool { return slots[a].key < slots[b].key })
-		for p, s := range slots {
-			grid[s.idx] = p + 1
-		}
-		return grid
-	}
-	samples := map[string][]float64{}
-	samplesNN := map[string][]float64{}
-	for _, dm := range m.Drivers {
-		samples[dm.AssetID] = make([]float64, 0, sims)
-		samplesNN[dm.AssetID] = make([]float64, 0, sims)
+	for i := range m.Drivers {
+		id := m.Drivers[i].AssetID
+		s.samples[id] = make([]float64, 0, sims)
+		s.samplesNN[id] = make([]float64, 0, sims)
 	}
 	for _, cm := range m.Constructors {
-		samples[cm.AssetID] = make([]float64, 0, sims)
-		samplesNN[cm.AssetID] = make([]float64, 0, sims)
+		s.samples[cm.AssetID] = make([]float64, 0, sims)
+		s.samplesNN[cm.AssetID] = make([]float64, 0, sims)
 	}
+	return s
+}
 
-	type slot struct {
-		idx   int
-		score float64
+// sprintLeg is the simulated sprint of one weekend.
+type sprintLeg struct {
+	grid, pos []int
+	dnf       []bool
+}
+
+// weekend simulates one weekend and adds each asset's score to the samples.
+func (s *simulator) weekend() {
+	qualiPos := s.qualifying()
+	gridPos := s.fixedGrid(qualiPos)
+	if gridPos == nil {
+		gridPos = qualiPos
 	}
-	rank := func(scores []float64) []int {
-		slots := make([]slot, n)
-		for i, s := range scores {
-			slots[i] = slot{i, s}
+	dnf, racePos := s.race(gridPos)
+
+	// Fastest lap and driver of the day: one winner each, sampled in
+	// proportion to the fitted probability. A retired car cannot take the
+	// fastest lap in the model.
+	flWinner := pickWeighted(s.rng, s.m.Drivers, dnf, func(dm *DriverModel) float64 { return dm.FLProb })
+	dotdWinner := pickWeighted(s.rng, s.m.Drivers, nil, func(dm *DriverModel) float64 { return dm.DOTDProb })
+
+	var sprint sprintLeg
+	if s.hasSprint {
+		sprint = s.sprint()
+	}
+	for i := range s.m.Drivers {
+		s.weekends[i] = rules.DriverWeekend{
+			QualiPos:  qualiPos[i],
+			GridPos:   gridPos[i],
+			FinishPos: racePos[i],
+			DNF:       dnf[i],
+			// Overtake points come from the fitted per-weekend rate. The
+			// rules award one point per overtake in the race and in the
+			// sprint alike, so the model books the whole weekend rate in
+			// the race leg.
+			Overtakes:  poisson(s.rng, s.m.Drivers[i].OvertakeLambda),
+			FastestLap: i == flWinner,
+			DOTD:       i == dotdWinner,
 		}
-		sort.Slice(slots, func(a, b int) bool { return slots[a].score < slots[b].score })
-		pos := make([]int, n)
-		for p, s := range slots {
-			pos[s.idx] = p + 1
+		if s.hasSprint {
+			s.weekends[i].HasSprint = true
+			s.weekends[i].SprintGrid = sprint.grid[i]
+			s.weekends[i].SprintPos = sprint.pos[i]
+			s.weekends[i].SprintDNF = sprint.dnf[i]
+		}
+	}
+	s.score()
+}
+
+// qualifying returns the qualifying positions: the known classification, or
+// a ranked sample of each driver's pace.
+func (s *simulator) qualifying() []int {
+	if len(s.cond.Quali) > 0 {
+		pos := make([]int, s.n)
+		for i := range s.m.Drivers {
+			pos[i] = s.cond.Quali[s.m.Drivers[i].TLA]
 		}
 		return pos
 	}
+	return s.samplePace()
+}
 
-	scores := make([]float64, n)
-	weekends := make([]rules.DriverWeekend, n)
+// samplePace samples a qualifying pace score per driver and ranks them.
+func (s *simulator) samplePace() []int {
+	for i := range s.m.Drivers {
+		dm := &s.m.Drivers[i]
+		s.scores[i] = dm.QualiMu + s.rng.NormFloat64()*dm.QualiSD
+	}
+	return rank(s.scores)
+}
 
-	for s := 0; s < sims; s++ {
-		// Qualifying: use the known classification, or sample a pace score
-		// per driver and rank.
-		var qualiPos []int
-		if len(cond.Quali) > 0 {
-			qualiPos = make([]int, n)
-			for i, dm := range m.Drivers {
-				qualiPos[i] = cond.Quali[dm.TLA]
-			}
-		} else {
-			for i, dm := range m.Drivers {
-				scores[i] = dm.QualiMu + rng.NormFloat64()*dm.QualiSD
-			}
-			qualiPos = rank(scores)
-		}
-		gridPos := fixedGrid(qualiPos)
-		if gridPos == nil {
-			gridPos = qualiPos
-		}
-
-		// Race: sample retirements, then rank the classified cars by a
-		// race-pace score that blends season pace with the grid slot. A
-		// retired car takes no classified position.
-		dnf := make([]bool, n)
-		for i, dm := range m.Drivers {
-			dnf[i] = rng.Float64() < dm.DNFProb
-			pace := (1-GridInfluence)*dm.RaceMu + GridInfluence*float64(gridPos[i])
-			scores[i] = pace + rng.NormFloat64()*dm.RaceSD
-			if dnf[i] {
-				scores[i] += 1000 // rank retired cars last
-			}
-		}
-		racePos := rank(scores)
-
-		// Fastest lap and driver of the day: one winner each, sampled in
-		// proportion to the fitted probability. A retired car cannot take
-		// the fastest lap in the model.
-		flWinner := pickWeighted(rng, m.Drivers, dnf, func(dm DriverModel) float64 { return dm.FLProb })
-		dotdWinner := pickWeighted(rng, m.Drivers, nil, func(dm DriverModel) float64 { return dm.DOTDProb })
-
-		var sqPos, sprintPos []int
-		var sprintDNF []bool
-		if hasSprint && len(cond.SprintFinish) > 0 {
-			// The sprint has run: use its grid and classification.
-			sqPos = make([]int, n)
-			sprintPos = make([]int, n)
-			sprintDNF = make([]bool, n)
-			for i, dm := range m.Drivers {
-				sqPos[i] = cond.SprintGrid[dm.TLA]
-				if sqPos[i] == 0 {
-					sqPos[i] = n
-				}
-				sprintPos[i] = cond.SprintFinish[dm.TLA]
-				sprintDNF[i] = cond.SprintDNF[dm.TLA] || sprintPos[i] == 0
-			}
-		} else if hasSprint {
-			// Use the known sprint grid (sprint qualifying has run), or
-			// sample one.
-			if len(cond.SprintGrid) > 0 {
-				sqPos = make([]int, n)
-				for i, dm := range m.Drivers {
-					sqPos[i] = cond.SprintGrid[dm.TLA]
-					if sqPos[i] == 0 {
-						sqPos[i] = n
-					}
-				}
+// fixedGrid resolves the starting grid from the known conditions given a
+// qualifying order, or returns nil when nothing is known.
+func (s *simulator) fixedGrid(qualiPos []int) []int {
+	if len(s.cond.Grid) == 0 && len(s.back) == 0 {
+		return nil
+	}
+	grid := make([]int, s.n)
+	if len(s.cond.Grid) > 0 {
+		for i := range s.m.Drivers {
+			if g, ok := s.cond.Grid[s.m.Drivers[i].TLA]; ok && g > 0 {
+				grid[i] = g
 			} else {
-				for i, dm := range m.Drivers {
-					scores[i] = dm.QualiMu + rng.NormFloat64()*dm.QualiSD
-				}
-				sqPos = rank(scores)
+				grid[i] = qualiPos[i]
 			}
-			sprintDNF = make([]bool, n)
-			for i, dm := range m.Drivers {
-				// A sprint is about a third of a race distance; scale the
-				// retirement risk down accordingly. The sprint grid slot
-				// blends in the same way as in the race.
-				sprintDNF[i] = rng.Float64() < dm.DNFProb/3
-				pace := (1-GridInfluence)*dm.RaceMu + GridInfluence*float64(sqPos[i])
-				scores[i] = pace + rng.NormFloat64()*dm.RaceSD
-				if sprintDNF[i] {
-					scores[i] += 1000
-				}
-			}
-			sprintPos = rank(scores)
 		}
-
-		for i, dm := range m.Drivers {
-			w := rules.DriverWeekend{
-				QualiPos:  qualiPos[i],
-				GridPos:   gridPos[i],
-				FinishPos: racePos[i],
-				DNF:       dnf[i],
-				// Overtake points come from the fitted per-weekend rate.
-				// The rules award one point per overtake in the race and
-				// in the sprint alike, so the model books the whole
-				// weekend rate in the race leg.
-				Overtakes:  poisson(rng, dm.OvertakeLambda),
-				FastestLap: i == flWinner,
-				DOTD:       i == dotdWinner,
-			}
-			if hasSprint {
-				w.HasSprint = true
-				w.SprintGrid = sqPos[i]
-				w.SprintPos = sprintPos[i]
-				w.SprintDNF = sprintDNF[i]
-			}
-			weekends[i] = w
-			bd := m.Rules.DriverBreakdown(w)
-			samples[dm.AssetID] = append(samples[dm.AssetID], float64(bd.Total()))
-			samplesNN[dm.AssetID] = append(samplesNN[dm.AssetID], float64(bd.NoNegative()))
-		}
-
-		for _, cm := range m.Constructors {
-			var ws []rules.DriverWeekend
-			for i, dm := range m.Drivers {
-				if dm.TeamID == cm.TeamID {
-					ws = append(ws, weekends[i])
-				}
-			}
-			if len(ws) != 2 {
-				continue
-			}
-			total, nn := m.Rules.ConstructorPointsBoth(ws[0], ws[1], 0)
-			samples[cm.AssetID] = append(samples[cm.AssetID], float64(total)+cm.PitResid)
-			samplesNN[cm.AssetID] = append(samplesNN[cm.AssetID], float64(nn)+math.Max(cm.PitResid, 0))
+		return grid
+	}
+	// Move the penalized drivers behind the rest, in qualifying order.
+	keys := make([]float64, s.n)
+	for i := range s.m.Drivers {
+		keys[i] = float64(qualiPos[i])
+		if s.back[s.m.Drivers[i].TLA] {
+			keys[i] += 100
 		}
 	}
+	return rank(keys)
+}
 
-	res := SimResult{Round: round, HasSprint: hasSprint, Sims: sims, projByID: map[string]*Projection{},
-		Samples: samples, SamplesNN: samplesNN}
+// race samples retirements, then ranks the classified cars by a race-pace
+// score that blends season pace with the grid slot. A retired car takes no
+// classified position.
+func (s *simulator) race(gridPos []int) (dnf []bool, pos []int) {
+	return s.runRace(gridPos, 1)
+}
+
+// runRace samples one race over a grid. dnfScale scales the retirement
+// risk: a sprint is about a third of a race distance.
+func (s *simulator) runRace(gridPos []int, dnfScale float64) (dnf []bool, pos []int) {
+	dnf = make([]bool, s.n)
+	g := s.m.GridInfluence
+	for i := range s.m.Drivers {
+		dm := &s.m.Drivers[i]
+		dnf[i] = s.rng.Float64() < dm.DNFProb/dnfScale
+		pace := (1-g)*dm.RaceMu + g*float64(gridPos[i])
+		s.scores[i] = pace + s.rng.NormFloat64()*dm.RaceSD
+		if dnf[i] {
+			s.scores[i] += 1000 // rank retired cars last
+		}
+	}
+	return dnf, rank(s.scores)
+}
+
+// sprint returns the sprint leg: the known result when the sprint has run,
+// otherwise a sample over the known or a sampled sprint grid.
+func (s *simulator) sprint() sprintLeg {
+	if len(s.cond.SprintFinish) > 0 {
+		leg := sprintLeg{grid: s.knownSprintGrid(), pos: make([]int, s.n), dnf: make([]bool, s.n)}
+		for i := range s.m.Drivers {
+			tla := s.m.Drivers[i].TLA
+			leg.pos[i] = s.cond.SprintFinish[tla]
+			leg.dnf[i] = s.cond.SprintDNF[tla] || leg.pos[i] == 0
+		}
+		return leg
+	}
+	var grid []int
+	if len(s.cond.SprintGrid) > 0 {
+		grid = s.knownSprintGrid()
+	} else {
+		grid = s.samplePace()
+	}
+	dnf, pos := s.runRace(grid, 3)
+	return sprintLeg{grid: grid, pos: pos, dnf: dnf}
+}
+
+// knownSprintGrid returns the known sprint grid. A driver without a slot
+// starts last.
+func (s *simulator) knownSprintGrid() []int {
+	grid := make([]int, s.n)
+	for i := range s.m.Drivers {
+		grid[i] = s.cond.SprintGrid[s.m.Drivers[i].TLA]
+		if grid[i] == 0 {
+			grid[i] = s.n
+		}
+	}
+	return grid
+}
+
+// score adds the score of each driver and constructor for the simulated
+// weekend to the samples.
+func (s *simulator) score() {
+	for i := range s.m.Drivers {
+		id := s.m.Drivers[i].AssetID
+		bd := s.m.Rules.DriverBreakdown(s.weekends[i])
+		s.samples[id] = append(s.samples[id], float64(bd.Total()))
+		s.samplesNN[id] = append(s.samplesNN[id], float64(bd.NoNegative()))
+	}
+	for _, cm := range s.m.Constructors {
+		var ws []rules.DriverWeekend
+		for i := range s.m.Drivers {
+			if s.m.Drivers[i].TeamID == cm.TeamID {
+				ws = append(ws, s.weekends[i])
+			}
+		}
+		if len(ws) != 2 {
+			continue
+		}
+		total, nn := s.m.Rules.ConstructorPointsBoth(ws[0], ws[1], 0)
+		s.samples[cm.AssetID] = append(s.samples[cm.AssetID], float64(total)+cm.PitResid)
+		s.samplesNN[cm.AssetID] = append(s.samplesNN[cm.AssetID], float64(nn)+math.Max(cm.PitResid, 0))
+	}
+}
+
+// result summarizes the samples into the projections of each asset.
+func (s *simulator) result(round int, hasSprint bool, sims int) SimResult {
+	res := SimResult{
+		Round: round, HasSprint: hasSprint, Sims: sims, projByID: map[string]*Projection{},
+		Samples: s.samples, SamplesNN: s.samplesNN,
+	}
 	add := func(id, name, kind string) {
-		sample := samples[id]
+		sample := s.samples[id]
 		if len(sample) == 0 {
 			return
 		}
-		p := summarize(sample)
-		p.MeanNN = mean(samplesNN[id])
+		p := Summarize(sample)
+		p.MeanNN = mean(s.samplesNN[id])
 		p.AssetID, p.Name, p.Kind = id, name, kind
 		res.Assets = append(res.Assets, p)
-		res.projByID[id] = &res.Assets[len(res.Assets)-1]
 	}
-	for _, dm := range m.Drivers {
+	for i := range s.m.Drivers {
+		dm := &s.m.Drivers[i]
 		add(dm.AssetID, dm.Name, "driver")
 	}
-	for _, cm := range m.Constructors {
+	for _, cm := range s.m.Constructors {
 		add(cm.AssetID, cm.Name, "constructor")
 	}
-	// Rebuild the index: append can move the slice.
-	res.projByID = map[string]*Projection{}
 	for i := range res.Assets {
 		res.projByID[res.Assets[i].AssetID] = &res.Assets[i]
 	}
 	return res
+}
+
+// rank returns the 1-based rank of each score, lowest first.
+func rank(scores []float64) []int {
+	type slot struct {
+		idx   int
+		score float64
+	}
+	slots := make([]slot, len(scores))
+	for i, sc := range scores {
+		slots[i] = slot{i, sc}
+	}
+	slices.SortFunc(slots, func(a, b slot) int { return cmp.Compare(a.score, b.score) })
+	pos := make([]int, len(scores))
+	for p, sl := range slots {
+		pos[sl.idx] = p + 1
+	}
+	return pos
 }
 
 func mean(sample []float64) float64 {
@@ -344,13 +404,8 @@ func mean(sample []float64) float64 {
 
 // Summarize computes the moments and percentiles of a sample.
 func Summarize(sample []float64) Projection {
-	return summarize(sample)
-}
-
-// summarize computes the moments and percentiles of a sample.
-func summarize(sample []float64) Projection {
 	s := append([]float64(nil), sample...)
-	sort.Float64s(s)
+	slices.Sort(s)
 	var sum float64
 	for _, v := range s {
 		sum += v
@@ -375,23 +430,23 @@ func summarize(sample []float64) Projection {
 
 // pickWeighted samples one driver index in proportion to a weight, and
 // skips excluded drivers. It returns -1 when every weight is zero.
-func pickWeighted(rng *rand.Rand, drivers []DriverModel, excluded []bool, w func(DriverModel) float64) int {
+func pickWeighted(rng *rand.Rand, drivers []DriverModel, excluded []bool, w func(*DriverModel) float64) int {
 	total := 0.0
-	for i, dm := range drivers {
-		if excluded != nil && excluded[i] {
+	for i := range drivers {
+		if i < len(excluded) && excluded[i] {
 			continue
 		}
-		total += w(dm)
+		total += w(&drivers[i])
 	}
 	if total <= 0 {
 		return -1
 	}
 	r := rng.Float64() * total
-	for i, dm := range drivers {
-		if excluded != nil && excluded[i] {
+	for i := range drivers {
+		if i < len(excluded) && excluded[i] {
 			continue
 		}
-		r -= w(dm)
+		r -= w(&drivers[i])
 		if r <= 0 {
 			return i
 		}

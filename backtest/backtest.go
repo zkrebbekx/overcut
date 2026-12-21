@@ -7,8 +7,9 @@
 package backtest
 
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/zkrebbekx/overcut/internal/dataset"
 	"github.com/zkrebbekx/overcut/model"
@@ -68,101 +69,46 @@ type Report struct {
 	HindsightTeamPts float64
 }
 
-// Run executes the walk-forward backtest with the given simulation count
-// per round.
-func Run(d dataset.Data, cfg rules.Config, sims int, seed uint64) Report {
+// Options sets up a backtest run.
+type Options struct {
+	// Sims is the simulation count per round.
+	Sims int
+	// Seed is the random seed of each simulation.
+	Seed uint64
+	// GridInfluence is the weight of the grid slot in the race finish
+	// score. Use model.DefaultGridInfluence unless you calibrate it.
+	GridInfluence float64
+}
+
+// Run executes the walk-forward backtest.
+func Run(d dataset.Data, cfg rules.Config, opts Options) Report {
 	var rep Report
-	completed := d.CompletedRounds()
-
 	var pooledPrev, pooledSeason []float64
-
-	for _, round := range completed {
+	completed := d.CompletedRounds()
+	for i := range completed {
+		round := &completed[i]
 		if round.Round < StartRound {
 			continue
 		}
-		m := model.Fit(d, cfg, round.Round-1)
-		sim := m.Simulate(round.Round, round.HasSprint, sims, seed)
-		// The Sunday-morning forecast: qualifying and the official grid known.
-		gridCond := model.Conditions{
-			Quali: positions(round.QualiOrder()),
-			Grid:  positions(round.GridOrder()),
-		}
-		if finish, sgrid, dnf := round.SprintOrder(); finish != nil {
-			gridCond.SprintGrid = positions(sgrid)
-			gridCond.SprintDNF = dnf
-			gridCond.SprintFinish = map[string]int{}
-			pos := 1
-			for _, tla := range finish {
-				if dnf[tla] {
-					continue
-				}
-				gridCond.SprintFinish[tla] = pos
-				pos++
-			}
-		}
-		gridSim := m.SimulateWith(round.Round, round.HasSprint, sims, seed, gridCond)
-
-		rr := RoundResult{Round: round.Round, Name: round.Name}
-
-		var projD, actD, gridD []float64
-		nD, nC := 0.0, 0.0
-		for _, a := range d.Assets {
-			actual, ok := a.RoundHistory(round.Round)
-			if !ok {
-				continue
-			}
-			proj, ok := sim.ByID(a.ID)
-			if !ok {
-				continue
-			}
-			gproj, _ := gridSim.ByID(a.ID)
-			err := math.Abs(proj.Mean - actual.Points)
-			if a.Kind == dataset.KindDriver {
-				rr.DriverMAE += err
-				rr.GridDriverMAE += math.Abs(gproj.Mean - actual.Points)
-				if actual.Points >= proj.P10 && actual.Points <= proj.P90 {
-					rr.Coverage++
-				}
-				if actual.Points >= gproj.P10 && actual.Points <= gproj.P90 {
-					rr.GridCoverage++
-				}
-				nD++
-				projD = append(projD, proj.Mean)
-				gridD = append(gridD, gproj.Mean)
-				actD = append(actD, actual.Points)
-
-				pooledPrev = append(pooledPrev, math.Abs(prevPoints(a, round.Round)-actual.Points))
-				pooledSeason = append(pooledSeason, math.Abs(seasonMean(a, round.Round)-actual.Points))
-			} else {
-				rr.ConsMAE += err
-				nC++
-			}
-		}
-		if nD > 0 {
-			rr.DriverMAE /= nD
-			rr.GridDriverMAE /= nD
-			rr.Coverage /= nD
-			rr.GridCoverage /= nD
-		}
-		if nC > 0 {
-			rr.ConsMAE /= nC
-		}
-		rr.SpearmanRho = spearman(projD, actD)
-		rr.GridSpearmanRho = spearman(gridD, actD)
-
-		rr.ModelTeamPts = teamActualPoints(d, cfg, round.Round, projections(d, sim, round.Round))
-		rr.GridTeamPts = teamActualPoints(d, cfg, round.Round, projections(d, gridSim, round.Round))
-		rr.NaiveTeamPts = teamActualPoints(d, cfg, round.Round, naiveProjections(d, round.Round))
-		rr.HindsightTeamPts = teamActualPoints(d, cfg, round.Round, actualAsProjection(d, round.Round))
-
-		rep.Rounds = append(rep.Rounds, rr)
+		sc := runRound(d, cfg, round, opts)
+		rep.Rounds = append(rep.Rounds, sc.rr)
+		pooledPrev = append(pooledPrev, sc.prev...)
+		pooledSeason = append(pooledSeason, sc.season...)
 	}
-
-	n := float64(len(rep.Rounds))
-	if n == 0 {
+	if len(rep.Rounds) == 0 {
 		return rep
 	}
-	for _, rr := range rep.Rounds {
+	rep.average()
+	rep.BaselinePrev = mean(pooledPrev)
+	rep.BaselineSeason = mean(pooledSeason)
+	return rep
+}
+
+// average sets the pooled measures to the mean over the rounds.
+func (rep *Report) average() {
+	n := float64(len(rep.Rounds))
+	for i := range rep.Rounds {
+		rr := &rep.Rounds[i]
 		rep.DriverMAE += rr.DriverMAE / n
 		rep.ConsMAE += rr.ConsMAE / n
 		rep.MeanSpearman += rr.SpearmanRho / n
@@ -175,16 +121,122 @@ func Run(d dataset.Data, cfg rules.Config, sims int, seed uint64) Report {
 		rep.NaiveTeamPts += rr.NaiveTeamPts / n
 		rep.HindsightTeamPts += rr.HindsightTeamPts / n
 	}
-	rep.BaselinePrev = mean(pooledPrev)
-	rep.BaselineSeason = mean(pooledSeason)
-	return rep
+}
+
+// roundScore accumulates the accuracy of one projected round.
+type roundScore struct {
+	rr     RoundResult
+	nD, nC float64
+
+	projD, gridD, actD []float64
+	// prev and season are the driver errors of the two naive baselines.
+	prev, season []float64
+}
+
+// runRound fits the model on the rounds before round, projects round
+// without and with the grid known, and scores both projections.
+func runRound(d dataset.Data, cfg rules.Config, round *dataset.Round, opts Options) *roundScore {
+	m := model.Fit(d, cfg, round.Round-1)
+	m.GridInfluence = opts.GridInfluence
+	sim := m.Simulate(round.Round, round.HasSprint, opts.Sims, opts.Seed)
+	// The Sunday-morning forecast: qualifying and the official grid known.
+	gridSim := m.SimulateWith(round.Round, round.HasSprint, opts.Sims, opts.Seed, gridConditions(round))
+
+	sc := &roundScore{rr: RoundResult{Round: round.Round, Name: round.Name}}
+	for i := range d.Assets {
+		sc.add(&d.Assets[i], round.Round, sim, gridSim)
+	}
+	sc.finish()
+
+	rr := &sc.rr
+	rr.ModelTeamPts = teamActualPoints(d, cfg, round.Round, projections(d, sim, round.Round))
+	rr.GridTeamPts = teamActualPoints(d, cfg, round.Round, projections(d, gridSim, round.Round))
+	rr.NaiveTeamPts = teamActualPoints(d, cfg, round.Round, naiveProjections(d, round.Round))
+	rr.HindsightTeamPts = teamActualPoints(d, cfg, round.Round, actualAsProjection(d, round.Round))
+	return sc
+}
+
+// gridConditions returns the known qualifying, grid and sprint result of a
+// finished round.
+func gridConditions(round *dataset.Round) model.Conditions {
+	cond := model.Conditions{
+		Quali: positions(round.QualiOrder()),
+		Grid:  positions(round.GridOrder()),
+	}
+	finish, sgrid, dnf := round.SprintOrder()
+	if finish == nil {
+		return cond
+	}
+	cond.SprintGrid = positions(sgrid)
+	cond.SprintDNF = dnf
+	cond.SprintFinish = map[string]int{}
+	pos := 1
+	for _, tla := range finish {
+		if dnf[tla] {
+			continue
+		}
+		cond.SprintFinish[tla] = pos
+		pos++
+	}
+	return cond
+}
+
+// add scores the projections of one asset against its official points.
+func (sc *roundScore) add(a *dataset.Asset, round int, sim, gridSim model.SimResult) {
+	actual, ok := a.RoundHistory(round)
+	if !ok {
+		return
+	}
+	proj, ok := sim.ByID(a.ID)
+	if !ok {
+		return
+	}
+	gproj, _ := gridSim.ByID(a.ID)
+	err := math.Abs(proj.Mean - actual.Points)
+	rr := &sc.rr
+	if a.Kind != dataset.KindDriver {
+		rr.ConsMAE += err
+		sc.nC++
+		return
+	}
+	rr.DriverMAE += err
+	rr.GridDriverMAE += math.Abs(gproj.Mean - actual.Points)
+	if actual.Points >= proj.P10 && actual.Points <= proj.P90 {
+		rr.Coverage++
+	}
+	if actual.Points >= gproj.P10 && actual.Points <= gproj.P90 {
+		rr.GridCoverage++
+	}
+	sc.nD++
+	sc.projD = append(sc.projD, proj.Mean)
+	sc.gridD = append(sc.gridD, gproj.Mean)
+	sc.actD = append(sc.actD, actual.Points)
+	sc.prev = append(sc.prev, math.Abs(prevPoints(a, round)-actual.Points))
+	sc.season = append(sc.season, math.Abs(seasonMean(a, round)-actual.Points))
+}
+
+// finish turns the sums into means and sets the rank correlations.
+func (sc *roundScore) finish() {
+	rr := &sc.rr
+	if sc.nD > 0 {
+		rr.DriverMAE /= sc.nD
+		rr.GridDriverMAE /= sc.nD
+		rr.Coverage /= sc.nD
+		rr.GridCoverage /= sc.nD
+	}
+	if sc.nC > 0 {
+		rr.ConsMAE /= sc.nC
+	}
+	rr.SpearmanRho = spearman(sc.projD, sc.actD)
+	rr.GridSpearmanRho = spearman(sc.gridD, sc.actD)
 }
 
 // projections converts a simulation into optimizer assets priced at the
 // round's real prices.
 func projections(d dataset.Data, sim model.SimResult, round int) []optimize.Asset {
 	var out []optimize.Asset
-	for _, a := range d.Assets {
+	for i := range d.Assets {
+		a := &d.Assets[i]
 		h, ok := a.RoundHistory(round)
 		if !ok {
 			continue
@@ -206,7 +258,8 @@ func projections(d dataset.Data, sim model.SimResult, round int) []optimize.Asse
 // strategy.
 func naiveProjections(d dataset.Data, round int) []optimize.Asset {
 	var out []optimize.Asset
-	for _, a := range d.Assets {
+	for i := range d.Assets {
+		a := &d.Assets[i]
 		h, ok := a.RoundHistory(round)
 		if !ok {
 			continue
@@ -222,7 +275,8 @@ func naiveProjections(d dataset.Data, round int) []optimize.Asset {
 // actualAsProjection uses the round's real points — the hindsight optimum.
 func actualAsProjection(d dataset.Data, round int) []optimize.Asset {
 	var out []optimize.Asset
-	for _, a := range d.Assets {
+	for i := range d.Assets {
+		a := &d.Assets[i]
 		h, ok := a.RoundHistory(round)
 		if !ok {
 			continue
@@ -250,7 +304,8 @@ func teamActualPoints(d dataset.Data, cfg rules.Config, round int, assets []opti
 	t := teams[0]
 
 	actual := map[string]float64{}
-	for _, a := range d.Assets {
+	for i := range d.Assets {
+		a := &d.Assets[i]
 		if h, ok := a.RoundHistory(round); ok {
 			actual[a.ID] = h.Points
 		}
@@ -284,17 +339,17 @@ func positions(order []string) map[string]int {
 	return out
 }
 
-func prevPoints(a dataset.Asset, round int) float64 {
+func prevPoints(a *dataset.Asset, round int) float64 {
 	if h, ok := a.RoundHistory(round - 1); ok {
 		return h.Points
 	}
 	return 0
 }
 
-func seasonMean(a dataset.Asset, round int) float64 {
+func seasonMean(a *dataset.Asset, round int) float64 {
 	var sum, n float64
-	for _, h := range a.History {
-		if h.Gameday < round {
+	for i := range a.History {
+		if h := &a.History[i]; h.Gameday < round {
 			sum += h.Points
 			n++
 		}
@@ -347,7 +402,7 @@ func ranks(v []float64) []float64 {
 	for i := range idx {
 		idx[i] = i
 	}
-	sort.Slice(idx, func(i, j int) bool { return v[idx[i]] < v[idx[j]] })
+	slices.SortFunc(idx, func(a, b int) int { return cmp.Compare(v[a], v[b]) })
 	out := make([]float64, len(v))
 	for i := 0; i < len(idx); {
 		j := i

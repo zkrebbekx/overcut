@@ -8,16 +8,42 @@
 package feed
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/zkrebbekx/overcut/internal/xerr"
 )
 
-// BaseURL is the feed location. A test can point it at a local server.
-var BaseURL = "https://fantasy.formula1.com/feeds/drivers"
+// DefaultBaseURL is the location of the public feed.
+const DefaultBaseURL = "https://fantasy.formula1.com/feeds/drivers"
+
+// The errors that Fetch returns. Test for them with errors.Is.
+var (
+	// ErrNotPublished reports that the feed has no document for the
+	// gameday.
+	ErrNotPublished = errors.New("feed: gameday not published")
+	// ErrStatus reports an unexpected HTTP status from the feed.
+	ErrStatus = errors.New("feed: unexpected status")
+)
+
+// Client reads the feed.
+type Client struct {
+	// BaseURL is the feed location. A test can point it at a local
+	// server.
+	BaseURL string
+	HTTP    *http.Client
+}
+
+// New returns a Client for the public feed with a 30-second timeout.
+func New() *Client {
+	return &Client{BaseURL: DefaultBaseURL, HTTP: &http.Client{Timeout: 30 * time.Second}}
+}
 
 // Player is one asset (driver or constructor) in one gameday document.
 type Player struct {
@@ -67,9 +93,11 @@ type Gameday struct {
 }
 
 type envelope struct {
-	Data struct {
-		Value []Player `json:"Value"`
-	} `json:"Data"`
+	Data envelopeData `json:"Data"`
+}
+
+type envelopeData struct {
+	Value []Player `json:"Value"`
 }
 
 // GamedayPoints returns the asset's official total points for the gameday.
@@ -102,21 +130,22 @@ func (p Player) Ownership() float64 {
 
 // Fetch downloads and parses one gameday document. Fetch returns
 // ErrNotPublished when the game has not published the gameday yet.
-func Fetch(client *http.Client, gameday int) (Gameday, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	url := fmt.Sprintf("%s/%d_en.json", BaseURL, gameday)
-	resp, err := client.Get(url)
+func (c *Client) Fetch(ctx context.Context, gameday int) (Gameday, error) {
+	url := fmt.Sprintf("%s/%d_en.json", c.BaseURL, gameday)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return Gameday{}, fmt.Errorf("feed: get %s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return Gameday{}, fmt.Errorf("feed: get %s: %w", url, err)
+	}
+	defer closeBody(resp)
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
 		return Gameday{}, ErrNotPublished
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Gameday{}, fmt.Errorf("feed: get %s: status %d", url, resp.StatusCode)
+		return Gameday{}, xerr.New(ErrStatus, "feed: get %s: status %d", url, resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -129,5 +158,8 @@ func Fetch(client *http.Client, gameday int) (Gameday, error) {
 	return Gameday{Gameday: gameday, Players: env.Data.Value}, nil
 }
 
-// ErrNotPublished reports that the feed has no document for the gameday.
-var ErrNotPublished = fmt.Errorf("feed: gameday not published")
+// closeBody closes a response body. The body is fully read or abandoned,
+// so a close error carries no information.
+func closeBody(resp *http.Response) {
+	_ = resp.Body.Close()
+}
