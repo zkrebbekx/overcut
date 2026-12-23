@@ -1,6 +1,6 @@
 {
  "season": 2026,
- "synced_at": "2026-12-07T21:28:54.211076985Z",
+ "synced_at": "2026-12-23T02:54:23.120643557Z",
  "rounds": [
   {
    "round": 1,
@@ -1162,7 +1162,7 @@
      "dnf": true
     },
     "BOR": {
-     "grid": 16,
+     "grid": 23,
      "pos": 11,
      "dnf": false
     },
@@ -1605,7 +1605,7 @@
      "dnf": true
     },
     "ALO": {
-     "grid": 21,
+     "grid": 23,
      "pos": 18,
      "dnf": false
     },
@@ -3830,7 +3830,7 @@
      "dnf": false
     },
     "LAW": {
-     "grid": 7,
+     "grid": 23,
      "pos": 14,
      "dnf": false,
      "fastest_lap": true
